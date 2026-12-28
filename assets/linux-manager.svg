@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="55%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="panelGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <!-- WhiteSur-style rounded squircle base -->
+  <rect x="8" y="8" width="112" height="112" rx="26" ry="26" fill="url(#bgGrad)"/>
+  <rect x="9.5" y="9.5" width="109" height="109" rx="24.5" ry="24.5" fill="none" stroke="#ffffff" stroke-opacity="0.24" stroke-width="1.5"/>
+
+  <!-- Inner glass card -->
+  <rect x="22" y="24" width="84" height="80" rx="14" ry="14" fill="url(#panelGrad)" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.2"/>
+
+  <!-- Top status dots (macOS/WhiteSur motif) -->
+  <circle cx="34" cy="36" r="3.5" fill="#f87171"/>
+  <circle cx="45" cy="36" r="3.5" fill="#fbbf24"/>
+  <circle cx="56" cy="36" r="3.5" fill="#34d399"/>
+
+  <!-- CLI prompt ">_" -->
+  <path d="M32 54 L42 61 L32 68" fill="none" stroke="#38bdf8" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="47" y1="68" x2="60" y2="68" stroke="#e2e8f0" stroke-width="4.2" stroke-linecap="round"/>
+
+  <!-- Control sliders (system management motif) -->
+  <line x1="32" y1="84" x2="96" y2="84" stroke="#ffffff" stroke-opacity="0.32" stroke-width="4.5" stroke-linecap="round"/>
+  <line x1="32" y1="84" x2="72" y2="84" stroke="url(#accentGrad)" stroke-width="4.5" stroke-linecap="round"/>
+  <circle cx="72" cy="84" r="6.5" fill="#ffffff"/>
+
+  <!-- Right-side metric bars -->
+  <rect x="74" y="48" width="22" height="6" rx="3" fill="#ffffff" fill-opacity="0.88"/>
+  <rect x="74" y="60" width="15" height="6" rx="3" fill="#34d399" fill-opacity="0.92"/>
+</svg>

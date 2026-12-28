@@ -1,0 +1,611 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from linux_mgr import __version__
+from linux_mgr.core.backup import list_backups, rollback_backup
+from linux_mgr.core.config import ensure_initialized, load_config
+from linux_mgr.core.paths import config_file, registry_file
+from linux_mgr.modules.power.service import (
+    get_power_snapshot,
+    set_cpu_boost,
+    set_refresh_rate,
+    switch_chassis_mode,
+)
+from linux_mgr.modules.scripts.service import (
+    list_items as list_script_items,
+    read_item_content,
+    read_item_logs,
+    register_item,
+    remove_item,
+)
+from linux_mgr.modules.services.service import (
+    control_service,
+    get_service_detail,
+    list_services,
+    read_service_logs,
+    register_service,
+    remove_service,
+)
+from linux_mgr.modules.apps.service import (
+    check_updates,
+    discover_unmanaged_apps,
+    launch_app,
+    list_apps,
+    register_app,
+    remove_app,
+    run_update,
+)
+
+
+def _emit(payload: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if isinstance(payload, str):
+        print(payload)
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _format_power_text(snap: dict[str, Any]) -> str:
+    rm = snap["rmechrevo"]
+    sensors = snap["sensors"]
+    supply = snap["supply"]
+    dgpu = snap["dgpu"]
+    disp = snap["display"]
+
+    mode_str = rm.get("mode_label", "不可用") if rm.get("available") else f"离线 ({rm.get('error', '')})"
+    ac_str = "接通电源" if supply.get("ac_online") else "电池供电"
+    bat_str = f"{supply.get('battery_capacity', '?')}% ({supply.get('battery_status', '?')})"
+    boost_val = snap.get("cpu_boost")
+    boost_str = "开启" if boost_val is True else ("关闭" if boost_val is False else "未知")
+    dgpu_tag = f"{dgpu['power_state']} ({'休眠省电' if dgpu['sleeping'] else '已唤醒'})"
+
+    lines = [
+        f"机身模式: {mode_str} | KDE 电源档位: {snap.get('power_profile') or '未知'}",
+        f"供电状态: {ac_str} | 电池: {bat_str}",
+        f"APU 功耗: {sensors.get('apu_ppt_w', '?')} W | CPU 温度: {sensors.get('cpu_temp_c', '?')} °C | 核显温度: {sensors.get('igpu_temp_c', '?')} °C",
+        f"风扇转速: 主 {sensors.get('fan_main_rpm', '?')} RPM / 副 {sensors.get('fan_secondary_rpm', '?')} RPM",
+        f"独显状态: {dgpu_tag} ({dgpu['pci_address']}) | CPU 睿频: {boost_str}",
+        f"显示输出: {disp.get('output')} {disp.get('mode') or '未知'} | 亮度: {disp.get('brightness_percent', '?')}%",
+    ]
+    return "\n".join(lines)
+
+
+def _format_scripts_text(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(暂无纳管项)"
+    lines: list[str] = []
+    current_group = None
+    for item in items:
+        grp = item.get("group", "其他")
+        if grp != current_group:
+            if lines:
+                lines.append("")
+            lines.append(f"[{grp}]")
+            current_group = grp
+        status = "OK" if item.get("exists") else "MISSING"
+        unit_info = ""
+        if item.get("systemd"):
+            sd = item["systemd"]
+            unit_info = f" [systemd:{sd.get('active')}/{sd.get('enabled')}]"
+        lines.append(f"  - {item['id']} ({item['kind']}, {status}{unit_info}) -> {item['path']}")
+    return "\n".join(lines)
+
+
+def _format_services_text(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(暂无服务)"
+    lines: list[str] = []
+    current_group = None
+    for item in items:
+        grp = item.get("group", "其他")
+        if grp != current_group:
+            if lines:
+                lines.append("")
+            lines.append(f"[{grp}]")
+            current_group = grp
+        mem = f", {item['memory_mb']}MB" if item.get("memory_mb") is not None else ""
+        ver = f", v={item['version']}" if item.get("version") else ""
+        ports = f", ports={','.join(item['ports'])}" if item.get("ports") else ""
+        lines.append(
+            f"  - {item['id']} ({item['scope']}, {item['active']}/{item['sub']}{mem}{ver}{ports}) -> {item['unit']}"
+        )
+    return "\n".join(lines)
+
+
+def _format_apps_text(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(暂无软件)"
+    lines: list[str] = []
+    current_group = None
+    for item in items:
+        grp = item.get("group", "其他")
+        if grp != current_group:
+            if lines:
+                lines.append("")
+            lines.append(f"[{grp}]")
+            current_group = grp
+        ver = f", v={item['version']}" if item.get("version") else ""
+        loc = item.get("install_dir") or ""
+        lines.append(f"  - {item['id']} ({item.get('source', '?')}{ver}) {item['name']} -> {loc}")
+    return "\n".join(lines)
+
+
+def _format_updates_text(report: dict[str, Any]) -> str:
+    s = report["summary"]
+    lines = [
+        f"可更新汇总: APT {s['apt_count']} 项 | Snap {s['snap_count']} 项 | Flatpak {s['flatpak_count']} 项 | 重点纳管 {s['managed_updates_count']} 项",
+    ]
+    if report.get("apt_refreshed"):
+        lines.append("APT 索引: 已刷新最新缓存")
+    elif report.get("apt_refresh_error"):
+        lines.append(f"APT 索引刷新失败: {report['apt_refresh_error']}")
+    if report["apt_upgradable"]:
+        lines.append("\n[APT 可更新]")
+        for item in report["apt_upgradable"][:20]:
+            lines.append(f"  - {item['name']}: {item['description']}")
+        if len(report["apt_upgradable"]) > 20:
+            lines.append(f"  ... 共 {len(report['apt_upgradable'])} 项")
+    if report["snap_updates"]:
+        lines.append("\n[Snap 可更新]")
+        for item in report["snap_updates"]:
+            lines.append(f"  - {item['name']}: -> {item['latest_version']}")
+    if report["flatpak_updates"]:
+        lines.append("\n[Flatpak 可更新]")
+        for item in report["flatpak_updates"]:
+            lines.append(f"  - {item['name']}: -> {item['latest_version']}")
+    if report["managed_updates"]:
+        lines.append("\n[重点软件 GitHub 版本对比]")
+        for m in report["managed_updates"]:
+            mark = "有更新" if m["has_update"] else "已是最新/待核对"
+            lines.append(f"  - {m['name']}: 当前 {m['current_version']} | 最新 {m['latest_version']} ({mark})")
+    if report.get("managed_manual"):
+        lines.append(f"\n[闭源 / 内置更新软件 ({len(report['managed_manual'])} 项)]")
+        for m in report["managed_manual"]:
+            lines.append(f"  - {m['name']}: 当前 {m['current_version']} | {m['update_note']}")
+    return "\n".join(lines)
+
+
+def _format_discover_text(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "未发现新的未纳管软件（本地 .deb / ~/.local/opt / AppImage 均已同步）。"
+    lines = [f"发现 {len(items)} 个未纳管软件："]
+    current_group = None
+    for item in items:
+        grp = item.get("group", "其他")
+        if grp != current_group:
+            lines.append(f"\n[{grp}]")
+            current_group = grp
+        ver = f", v={item['version']}" if item.get("version") else ""
+        lines.append(f"  - {item['id']} ({item['source']}{ver}) -> {item.get('install_dir', '')}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lm",
+        description="Linux管理 — CLI-First 本机统一管理中心",
+    )
+    parser.add_argument("--version", action="version", version=f"linux-manager {__version__}")
+    parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
+    sub = parser.add_subparsers(dest="command")
+
+    # status
+    p_status = sub.add_parser("status", help="查看本机整体概览")
+    p_status.add_argument("--json", action="store_true", dest="json_flag")
+
+    # gui
+    sub.add_parser("gui", help="启动 Kirigami 6 桌面管理界面")
+
+    # power
+    p_power = sub.add_parser("power", help="电源、散热、显示与独显状态管理")
+    power_sub = p_power.add_subparsers(dest="power_cmd", required=True)
+
+    p_power_status = power_sub.add_parser("status", help="查看实时电源与传感器状态")
+    p_power_status.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_power_mode = power_sub.add_parser("set-mode", help="切换 RMechrevo 机身模式")
+    p_power_mode.add_argument("mode", choices=["turbo", "balanced", "office"])
+    p_power_mode.add_argument("--dry-run", action="store_true")
+    p_power_mode.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_power_refresh = power_sub.add_parser("set-refresh", help="切换内屏刷新率 (60 / 240)")
+    p_power_refresh.add_argument("hz", type=int, choices=[60, 240])
+    p_power_refresh.add_argument("--dry-run", action="store_true")
+    p_power_refresh.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_power_boost = power_sub.add_parser("set-boost", help="开关 CPU 睿频 (需提权)")
+    p_power_boost.add_argument("state", choices=["on", "off"])
+    p_power_boost.add_argument("--dry-run", action="store_true")
+    p_power_boost.add_argument("--json", action="store_true", dest="json_flag")
+
+    # scripts
+    p_scripts = sub.add_parser("scripts", help="本机脚本、udev 规则与联动服务纳管")
+    scripts_sub = p_scripts.add_subparsers(dest="scripts_cmd", required=True)
+
+    p_sc_list = scripts_sub.add_parser("list", help="列出所有纳管脚本与规则")
+    p_sc_list.add_argument("--kind", choices=["script", "udev", "systemd", "config"])
+    p_sc_list.add_argument("--group")
+    p_sc_list.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_sc_show = scripts_sub.add_parser("show", help="查看纳管文件内容")
+    p_sc_show.add_argument("id")
+    p_sc_show.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_sc_logs = scripts_sub.add_parser("logs", help="查看关联 systemd 服务的日志")
+    p_sc_logs.add_argument("id")
+    p_sc_logs.add_argument("--lines", type=int, default=80)
+    p_sc_logs.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_sc_reg = scripts_sub.add_parser("register", help="新增或更新一个纳管项")
+    p_sc_reg.add_argument("--id", required=True)
+    p_sc_reg.add_argument("--name", required=True)
+    p_sc_reg.add_argument("--kind", required=True, choices=["script", "udev", "systemd", "config"])
+    p_sc_reg.add_argument("--path", required=True)
+    p_sc_reg.add_argument("--group", default="其他")
+    p_sc_reg.add_argument("--desc", default="")
+    p_sc_reg.add_argument("--unit")
+    p_sc_reg.add_argument("--scope", choices=["user", "system"], default="user")
+    p_sc_reg.add_argument("--tags", default="")
+    p_sc_reg.add_argument("--dry-run", action="store_true")
+    p_sc_reg.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_sc_rm = scripts_sub.add_parser("remove", help="从清单中移除纳管项（不删原文件）")
+    p_sc_rm.add_argument("id")
+    p_sc_rm.add_argument("--dry-run", action="store_true")
+    p_sc_rm.add_argument("--json", action="store_true", dest="json_flag")
+
+    # services
+    p_svc = sub.add_parser("services", help="系统服务与自部署后台管理")
+    svc_sub = p_svc.add_subparsers(dest="services_cmd", required=True)
+
+    p_svc_list = svc_sub.add_parser("list", help="列出纳管或全部 systemd 服务")
+    p_svc_list.add_argument("--view", choices=["managed", "user", "system"], default="managed")
+    p_svc_list.add_argument("--group")
+    p_svc_list.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_svc_status = svc_sub.add_parser("status", help="查看单个服务详细状态、内存与端口")
+    p_svc_status.add_argument("target")
+    p_svc_status.add_argument("--scope", choices=["user", "system"])
+    p_svc_status.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_svc_logs = svc_sub.add_parser("logs", help="查看服务 journalctl 日志")
+    p_svc_logs.add_argument("target")
+    p_svc_logs.add_argument("--scope", choices=["user", "system"])
+    p_svc_logs.add_argument("--lines", type=int, default=80)
+    p_svc_logs.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_svc_act = svc_sub.add_parser("action", help="对服务执行启停/重启/自启开关")
+    p_svc_act.add_argument("act", choices=["start", "stop", "restart", "enable", "disable"])
+    p_svc_act.add_argument("target")
+    p_svc_act.add_argument("--scope", choices=["user", "system"])
+    p_svc_act.add_argument("--dry-run", action="store_true")
+    p_svc_act.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_svc_reg = svc_sub.add_parser("register", help="注册或更新纳管服务")
+    p_svc_reg.add_argument("--id", required=True)
+    p_svc_reg.add_argument("--name", required=True)
+    p_svc_reg.add_argument("--unit", required=True)
+    p_svc_reg.add_argument("--scope", choices=["user", "system"], default="user")
+    p_svc_reg.add_argument("--group", default="其他")
+    p_svc_reg.add_argument("--desc", default="")
+    p_svc_reg.add_argument("--version-cmd")
+    p_svc_reg.add_argument("--dry-run", action="store_true")
+    p_svc_reg.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_svc_rm = svc_sub.add_parser("remove", help="移除纳管服务（不影响实际 systemd 服务）")
+    p_svc_rm.add_argument("id")
+    p_svc_rm.add_argument("--dry-run", action="store_true")
+    p_svc_rm.add_argument("--json", action="store_true", dest="json_flag")
+
+    # apps
+    p_apps = sub.add_parser("apps", help="Linux 软件发现、启动、目录定位与更新检查")
+    apps_sub = p_apps.add_subparsers(dest="apps_cmd", required=True)
+
+    p_apps_list = apps_sub.add_parser("list", help="列出不同来源的已安装软件")
+    p_apps_list.add_argument("--view", choices=["managed", "desktop", "opt", "apt", "snap", "flatpak"], default="managed")
+    p_apps_list.add_argument("--group")
+    p_apps_list.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_apps_launch = apps_sub.add_parser("launch", help="一键启动指定软件")
+    p_apps_launch.add_argument("target")
+    p_apps_launch.add_argument("--dry-run", action="store_true")
+    p_apps_launch.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_apps_chk = apps_sub.add_parser("check-updates", help="检查 APT/Snap/Flatpak/重点软件更新")
+    p_apps_chk.add_argument("--source", choices=["all", "apt", "snap", "flatpak", "managed"], default="all")
+    p_apps_chk.add_argument("--refresh-apt", action="store_true", help="检查前先执行 apt-get update 刷新本地索引")
+    p_apps_chk.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_apps_disc = apps_sub.add_parser("discover", help="扫描未纳管的本地 .deb / opt / AppImage 软件")
+    p_apps_disc.add_argument("--auto-register", action="store_true", help="将发现的软件自动写入 apps.toml")
+    p_apps_disc.add_argument("--dry-run", action="store_true")
+    p_apps_disc.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_apps_upd = apps_sub.add_parser("update", help="触发更新（apt / snap / flatpak / 纳管软件 ID）")
+    p_apps_upd.add_argument("target")
+    p_apps_upd.add_argument("--dry-run", action="store_true")
+    p_apps_upd.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_apps_reg = apps_sub.add_parser("register", help="新增或更新重点纳管软件")
+    p_apps_reg.add_argument("--id", required=True)
+    p_apps_reg.add_argument("--name", required=True)
+    p_apps_reg.add_argument("--source", default="opt")
+    p_apps_reg.add_argument("--group", default="其他")
+    p_apps_reg.add_argument("--install-dir", default="")
+    p_apps_reg.add_argument("--launch-cmd", default="")
+    p_apps_reg.add_argument("--desktop-id", default="")
+    p_apps_reg.add_argument("--version-cmd", default="")
+    p_apps_reg.add_argument("--github-repo", default="")
+    p_apps_reg.add_argument("--update-cmd", default="")
+    p_apps_reg.add_argument("--update-note", default="")
+    p_apps_reg.add_argument("--desc", default="")
+    p_apps_reg.add_argument("--dry-run", action="store_true")
+    p_apps_reg.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_apps_rm = apps_sub.add_parser("remove", help="从重点清单移除软件（不卸载）")
+    p_apps_rm.add_argument("id")
+    p_apps_rm.add_argument("--dry-run", action="store_true")
+    p_apps_rm.add_argument("--json", action="store_true", dest="json_flag")
+
+    # config
+    p_cfg = sub.add_parser("config", help="查看或初始化声明式配置")
+    cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
+
+    p_cfg_show = cfg_sub.add_parser("show", help="显示当前生效配置")
+    p_cfg_show.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_cfg_init = cfg_sub.add_parser("init", help="初始化默认配置与清单")
+    p_cfg_init.add_argument("--json", action="store_true", dest="json_flag")
+
+    # backup
+    p_bak = sub.add_parser("backup", help="查看与回滚配置快照")
+    bak_sub = p_bak.add_subparsers(dest="backup_cmd", required=True)
+
+    p_bak_list = bak_sub.add_parser("list", help="列出最近备份")
+    p_bak_list.add_argument("--limit", type=int, default=20)
+    p_bak_list.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_bak_rb = bak_sub.add_parser("rollback", help="按 backup_id 回滚文件")
+    p_bak_rb.add_argument("backup_id")
+    p_bak_rb.add_argument("--dry-run", action="store_true")
+    p_bak_rb.add_argument("--json", action="store_true", dest="json_flag")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    as_json = bool(getattr(args, "json", False) or getattr(args, "json_flag", False))
+
+    try:
+        if not args.command or args.command == "status":
+            snap = get_power_snapshot(include_display=True)
+            scripts = list_script_items(include_systemd_status=True)
+            services = list_services(view="managed", include_version=False)
+            apps = list_apps(view="managed", include_version=False)
+            svc_active = sum(1 for item in services if item.get("active") == "active")
+            summary = {
+                "version": __version__,
+                "power": snap,
+                "scripts_count": len(scripts),
+                "scripts_missing": sum(1 for item in scripts if not item.get("exists")),
+                "services_count": len(services),
+                "services_active": svc_active,
+                "apps_count": len(apps),
+            }
+            if as_json:
+                _emit(summary, True)
+            else:
+                print(f"Linux管理 v{__version__}")
+                print(_format_power_text(snap))
+                print(f"纳管脚本/规则: 共 {summary['scripts_count']} 项（缺失 {summary['scripts_missing']} 项）")
+                print(f"重点纳管服务: {svc_active}/{summary['services_count']} 运行中")
+                print(f"重点纳管软件: 共 {summary['apps_count']} 项")
+            return 0
+
+        if args.command == "gui":
+            from linux_mgr.ui.app import launch_gui
+
+            return launch_gui()
+
+        if args.command == "power":
+            if args.power_cmd == "status":
+                snap = get_power_snapshot(include_display=True)
+                _emit(snap if as_json else _format_power_text(snap), as_json)
+                return 0
+            if args.power_cmd == "set-mode":
+                res = switch_chassis_mode(args.mode, dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+            if args.power_cmd == "set-refresh":
+                res = set_refresh_rate(args.hz, dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+            if args.power_cmd == "set-boost":
+                res = set_cpu_boost(args.state == "on", privilege_mode="cli", dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+
+        if args.command == "scripts":
+            if args.scripts_cmd == "list":
+                items = list_script_items(kind=args.kind, group=args.group, include_systemd_status=True)
+                _emit(items if as_json else _format_scripts_text(items), as_json)
+                return 0
+            if args.scripts_cmd == "show":
+                res = read_item_content(args.id)
+                _emit(res if as_json else res["content"], as_json)
+                return 0
+            if args.scripts_cmd == "logs":
+                res = read_item_logs(args.id, lines=args.lines)
+                _emit(res if as_json else res["logs"], as_json)
+                return 0
+            if args.scripts_cmd == "register":
+                tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+                res = register_item(
+                    item_id=args.id,
+                    name=args.name,
+                    kind=args.kind,
+                    path=args.path,
+                    description=args.desc,
+                    group=args.group,
+                    unit=args.unit,
+                    scope=args.scope,
+                    tags=tags,
+                    dry_run=args.dry_run,
+                )
+                _emit(res, as_json)
+                return 0
+            if args.scripts_cmd == "remove":
+                res = remove_item(args.id, dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+
+        if args.command == "services":
+            if args.services_cmd == "list":
+                items = list_services(view=args.view, group=args.group, include_version=(args.view == "managed"))
+                _emit(items if as_json else _format_services_text(items), as_json)
+                return 0
+            if args.services_cmd == "status":
+                detail = get_service_detail(args.target, scope_hint=args.scope)
+                _emit(detail, as_json)
+                return 0
+            if args.services_cmd == "logs":
+                res = read_service_logs(args.target, scope_hint=args.scope, lines=args.lines)
+                _emit(res if as_json else res["logs"], as_json)
+                return 0
+            if args.services_cmd == "action":
+                res = control_service(
+                    args.act,
+                    args.target,
+                    scope_hint=args.scope,
+                    privilege_mode="cli",
+                    dry_run=args.dry_run,
+                )
+                _emit(res, as_json)
+                return 0
+            if args.services_cmd == "register":
+                res = register_service(
+                    service_id=args.id,
+                    name=args.name,
+                    unit=args.unit,
+                    scope=args.scope,
+                    group=args.group,
+                    description=args.desc,
+                    version_cmd=args.version_cmd,
+                    dry_run=args.dry_run,
+                )
+                _emit(res, as_json)
+                return 0
+            if args.services_cmd == "remove":
+                res = remove_service(args.id, dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+
+        if args.command == "apps":
+            if args.apps_cmd == "list":
+                items = list_apps(view=args.view, group=args.group, include_version=(args.view == "managed"))
+                _emit(items if as_json else _format_apps_text(items), as_json)
+                return 0
+            if args.apps_cmd == "launch":
+                res = launch_app(args.target, dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+            if args.apps_cmd == "check-updates":
+                report = check_updates(source=args.source, refresh_apt=args.refresh_apt, privilege_mode="cli")
+                _emit(report if as_json else _format_updates_text(report), as_json)
+                return 0
+            if args.apps_cmd == "discover":
+                discovered = discover_unmanaged_apps()
+                if args.auto_register and discovered:
+                    registered = [
+                        register_app(
+                            app_id=item["id"],
+                            name=item["name"],
+                            source=item["source"],
+                            group=item.get("group", "其他"),
+                            install_dir=item.get("install_dir", ""),
+                            launch_cmd=item.get("launch_cmd", ""),
+                            desktop_id=item.get("desktop_id", ""),
+                            version_cmd=item.get("version_cmd", ""),
+                            github_repo=item.get("github_repo", ""),
+                            update_cmd=item.get("update_cmd", ""),
+                            update_note=item.get("update_note", ""),
+                            description=item.get("description", ""),
+                            dry_run=args.dry_run,
+                        )
+                        for item in discovered
+                    ]
+                    payload = {"discovered": discovered, "registered": registered, "dry_run": args.dry_run}
+                    _emit(payload if as_json else f"已处理 {len(registered)} 个新发现软件。", as_json)
+                else:
+                    _emit(discovered if as_json else _format_discover_text(discovered), as_json)
+                return 0
+            if args.apps_cmd == "update":
+                res = run_update(args.target, privilege_mode="cli", dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+            if args.apps_cmd == "register":
+                res = register_app(
+                    app_id=args.id,
+                    name=args.name,
+                    source=args.source,
+                    group=args.group,
+                    install_dir=args.install_dir,
+                    launch_cmd=args.launch_cmd,
+                    desktop_id=args.desktop_id,
+                    version_cmd=args.version_cmd,
+                    github_repo=args.github_repo,
+                    update_cmd=args.update_cmd,
+                    update_note=args.update_note,
+                    description=args.desc,
+                    dry_run=args.dry_run,
+                )
+                _emit(res, as_json)
+                return 0
+            if args.apps_cmd == "remove":
+                res = remove_app(args.id, dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+
+        if args.command == "config":
+            if args.config_cmd == "init":
+                created = ensure_initialized()
+                _emit(
+                    {
+                        "config_file": str(config_file()),
+                        "scripts_registry": str(registry_file("scripts")),
+                        "created": created,
+                    },
+                    as_json,
+                )
+                return 0
+            if args.config_cmd == "show":
+                _emit(load_config(), as_json)
+                return 0
+
+        if args.command == "backup":
+            if args.backup_cmd == "list":
+                records = [r.to_dict() for r in list_backups(limit=args.limit)]
+                _emit(records, as_json)
+                return 0
+            if args.backup_cmd == "rollback":
+                res = rollback_backup(args.backup_id, dry_run=args.dry_run)
+                _emit(res, as_json)
+                return 0
+
+        parser.print_help()
+        return 1
+    except Exception as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"错误: {exc}", file=sys.stderr)
+        return 1

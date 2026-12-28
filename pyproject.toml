@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linux-manager"
+version = "0.1.0"
+description = "CLI-First modular Linux management center for Kubuntu / KDE Plasma 6"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+lm = "linux_mgr.cli:main"
+linux-mgr = "linux_mgr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

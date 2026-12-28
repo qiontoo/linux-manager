@@ -1,0 +1,102 @@
+import QtQuick
+import QtQuick.Controls as Controls
+import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
+
+Kirigami.ApplicationWindow {
+    id: root
+    title: "Linux管理"
+    width: 1080
+    height: 700
+    minimumWidth: 420
+    minimumHeight: 380
+
+    property int currentTab: 0
+    property bool compactWindow: root.width < 760
+    readonly property var pageSources: [
+        "PowerPage.qml",
+        "ScriptsPage.qml",
+        "ServicesPage.qml",
+        "AppsPage.qml"
+    ]
+
+    function switchTab(idx) {
+        root.currentTab = idx
+        if (idx === 1) {
+            managerBridge.refreshScripts()
+        } else if (idx === 2) {
+            managerBridge.refreshServices("managed")
+        } else if (idx === 3) {
+            managerBridge.refreshApps("managed")
+        }
+    }
+
+    Connections {
+        target: managerBridge
+        function onToastMessage(level, message) {
+            root.showPassiveNotification(message, level === "error" ? 4500 : 2500)
+        }
+    }
+
+    pageStack.initialPage: stackContainer
+
+    Kirigami.Page {
+        id: stackContainer
+        padding: 0
+        globalToolBarStyle: Kirigami.ApplicationHeaderStyle.None
+
+        GridLayout {
+            anchors.fill: parent
+            columns: root.compactWindow ? 1 : 2
+            columnSpacing: 0
+            rowSpacing: 0
+
+            Rectangle {
+                Layout.fillWidth: root.compactWindow
+                Layout.fillHeight: !root.compactWindow
+                implicitWidth: Math.max(56, Math.min(196, root.width - 704))
+                implicitHeight: navigation.implicitHeight + 12
+                color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.04)
+
+                GridLayout {
+                    id: navigation
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.margins: 6
+                    columns: root.compactWindow ? 4 : 1
+                    uniformCellWidths: true
+
+                    Repeater {
+                        model: [
+                            { label: "电源与监控", icon: "battery-good" },
+                            { label: "脚本与规则", icon: "utilities-terminal" },
+                            { label: "系统服务", icon: "system-run" },
+                            { label: "软件管理", icon: "applications-all" }
+                        ]
+                        delegate: Controls.Button {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: root.compactWindow ? ["电源", "脚本", "服务", "软件"][index] : modelData.label
+                            icon.name: modelData.icon
+                            display: !root.compactWindow && navigation.width < 132 ? Controls.AbstractButton.IconOnly : Controls.AbstractButton.TextBesideIcon
+                            Controls.ToolTip.visible: hovered && display === Controls.AbstractButton.IconOnly
+                            Controls.ToolTip.text: modelData.label
+                            checked: root.currentTab === index
+                            onClicked: root.switchTab(index)
+                        }
+                    }
+                }
+            }
+
+            Loader {
+                id: pageLoader
+                Layout.minimumWidth: 0
+                Layout.minimumHeight: 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                source: root.pageSources[root.currentTab]
+            }
+        }
+    }
+}
