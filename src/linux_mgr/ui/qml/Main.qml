@@ -13,11 +13,13 @@ Kirigami.ApplicationWindow {
 
     property int currentTab: 0
     property bool compactWindow: root.width < 760
-    readonly property var pageSources: [
-        "PowerPage.qml",
-        "ScriptsPage.qml",
-        "ServicesPage.qml",
-        "AppsPage.qml"
+    readonly property var pages: [
+        { label: "电源与监控", shortName: "电源", icon: "battery-good", source: "PowerPage.qml" },
+        { label: "脚本与规则", shortName: "脚本", icon: "utilities-terminal", source: "ScriptsPage.qml" },
+        { label: "系统服务", shortName: "服务", icon: "system-run", source: "ServicesPage.qml" },
+        { label: "软件管理", shortName: "软件", icon: "applications-all", source: "AppsPage.qml" },
+        { label: "网络状态", shortName: "网络", icon: "network-wired", source: "NetworkPage.qml" },
+        { label: "配置与备份", shortName: "配置", icon: "document-revert", source: "RegistryPage.qml" }
     ]
 
     function switchTab(idx) {
@@ -64,22 +66,18 @@ Kirigami.ApplicationWindow {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.margins: 6
-                    columns: root.compactWindow ? 4 : 1
+                    columns: root.compactWindow ? root.pages.length : 1
                     uniformCellWidths: true
 
                     Repeater {
-                        model: [
-                            { label: "电源与监控", icon: "battery-good" },
-                            { label: "脚本与规则", icon: "utilities-terminal" },
-                            { label: "系统服务", icon: "system-run" },
-                            { label: "软件管理", icon: "applications-all" }
-                        ]
+                        model: root.pages
                         delegate: Controls.Button {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            text: root.compactWindow ? ["电源", "脚本", "服务", "软件"][index] : modelData.label
+                            text: root.compactWindow ? modelData.shortName : modelData.label
                             icon.name: modelData.icon
-                            display: !root.compactWindow && navigation.width < 132 ? Controls.AbstractButton.IconOnly : Controls.AbstractButton.TextBesideIcon
+                            display: root.width < 600 ? Controls.AbstractButton.TextOnly
+                                : !root.compactWindow && navigation.width < 132 ? Controls.AbstractButton.IconOnly : Controls.AbstractButton.TextBesideIcon
                             Controls.ToolTip.visible: hovered && display === Controls.AbstractButton.IconOnly
                             Controls.ToolTip.text: modelData.label
                             checked: root.currentTab === index
@@ -95,7 +93,7 @@ Kirigami.ApplicationWindow {
                 Layout.minimumHeight: 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                source: root.pageSources[root.currentTab]
+                source: root.pages[root.currentTab].source
             }
         }
     }

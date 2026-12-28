@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import shutil
+import tomllib
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
-from linux_mgr.core.paths import backup_dir
+from linux_mgr.core.paths import backup_dir, config_file, config_root
 
 
 @dataclass(frozen=True)
@@ -83,8 +85,12 @@ def list_backups(limit: int = 20) -> list[BackupRecord]:
 
 
 def rollback_backup(backup_id: str, dry_run: bool = False) -> dict[str, Any]:
+    if not backup_id or backup_id in (".", "..") or Path(backup_id).name != backup_id:
+        raise ValueError("无效快照 ID")
     entry_dir = backup_dir() / backup_id
     meta_file = entry_dir / "meta.json"
+    if entry_dir.is_symlink() or meta_file.is_symlink():
+        raise ValueError("无效快照目录")
     if not meta_file.exists():
         raise FileNotFoundError(f"Backup not found: {backup_id}")
 
@@ -92,15 +98,37 @@ def rollback_backup(backup_id: str, dry_run: bool = False) -> dict[str, Any]:
     record = BackupRecord(**raw)
     snapshot = Path(record.snapshot_path)
     target = Path(record.source_path)
-    if not snapshot.exists():
+    root = config_root().resolve()
+    if (record.id != backup_id or snapshot != entry_dir / target.name or snapshot.is_symlink()
+            or target != target.resolve() or target.parent not in (root, root / "registry")
+            or target.suffix not in (".toml", ".conf") or not backup_id.endswith("-" + target.name)):
+        raise ValueError("快照路径与本机配置不匹配")
+    if not snapshot.is_file():
         raise FileNotFoundError(f"Snapshot payload missing: {snapshot}")
 
+    payload = snapshot.read_bytes()
+    if target.suffix == ".toml":
+        tomllib.loads(payload.decode("utf-8"))
+    previous_id = None
     if not dry_run:
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(snapshot, target)
+        if target.exists():
+            keep = 30
+            if config_file().is_file():
+                try:
+                    general = tomllib.loads(config_file().read_text(encoding="utf-8")).get("general", {})
+                    keep = int(general.get("max_backups", 30))
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            previous_id = create_backup(target, reason="before-rollback", max_keep=keep).id
+        with NamedTemporaryFile(dir=target.parent, delete_on_close=False) as staged:
+            staged.write(payload)
+            staged.flush()
+            Path(staged.name).replace(target)
 
     return {
         "backup_id": record.id,
         "restored_to": str(target),
+        "previous_backup_id": previous_id,
         "dry_run": dry_run,
     }

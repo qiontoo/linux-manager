@@ -10,6 +10,8 @@ from PyQt6.QtQml import QQmlApplicationEngine
 
 from linux_mgr.core.config import ensure_initialized
 from linux_mgr.ui.bridge import ManagerBridge
+from linux_mgr.ui.network_bridge import NetworkBridge
+from linux_mgr.ui.registry_bridge import RegistryBridge
 
 
 def launch_gui() -> int:
@@ -30,6 +32,11 @@ def launch_gui() -> int:
 
     engine = QQmlApplicationEngine()
     bridge = ManagerBridge()
+    network = NetworkBridge()
+    registry = RegistryBridge()
+    registry.changed.connect(bridge.registryChanged)
+    engine.rootContext().setContextProperty("networkBridge", network)
+    engine.rootContext().setContextProperty("registryBridge", registry)
     engine.rootContext().setContextProperty("managerBridge", bridge)
     app.aboutToQuit.connect(bridge.shutdown)
 

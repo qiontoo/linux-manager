@@ -12,6 +12,7 @@ Kirigami.Page {
     property string searchQuery: ""
     property var selectedApp: null
     property var collapsedGroups: ({})
+    onCurrentViewChanged: page.selectedApp = null
 
     function sourceColor(src) {
         if (src === "opt") return "#3b82f6"
@@ -385,8 +386,14 @@ Kirigami.Page {
                             onClicked: managerBridge.openPathInFiles(page.selectedApp.install_dir)
                         }
                         Controls.Button {
+                            objectName: "openReleaseButton"
+                            text: "官方稳定版 Release"
+                            visible: Boolean(page.selectedApp && page.selectedApp.id && page.selectedApp.github_repo)
+                            onClicked: managerBridge.openRelease(page.selectedApp.id)
+                        }
+                        Controls.Button {
                             text: "更新此项"
-                            visible: Boolean(page.selectedApp && page.selectedApp.update_cmd)
+                            visible: Boolean(page.selectedApp && !page.selectedApp.github_repo && page.selectedApp.update_cmd)
                             onClicked: managerBridge.triggerUpdate(page.selectedApp.id)
                         }
                         Controls.Button {

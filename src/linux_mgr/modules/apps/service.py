@@ -22,6 +22,7 @@ from linux_mgr.core.toml_io import dump_toml, load_toml
 
 FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
 VERSION_NUM_RE = re.compile(r"\d+(?:\.\d+)+")
+GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]{1,100}")
 DPKG_PKG_RE = re.compile(r"dpkg-query\s+.*?\s([a-z0-9][a-z0-9+.-]+)\s*(?:2>|;|\||$)")
 _ETAG_LOCK = threading.Lock()
 _ETAG_CACHE_PATH = Path.home() / ".cache" / "linux-manager" / "github_etags.json"
@@ -385,6 +386,23 @@ def launch_app(target: str, desktop_id: str = "", launch_cmd: str = "", dry_run:
     return {"ok": True, "dry_run": False, "target": target, "command": cmd}
 
 
+def _valid_github_repo(repo: str) -> bool:
+    if not isinstance(repo, str) or not GITHUB_REPO_RE.fullmatch(repo):
+        return False
+    owner, name = repo.split("/")
+    return len(owner) <= 39 and name not in {".", ".."} and not name.lower().endswith(".git")
+
+
+def release_url(target: str) -> str:
+    for item in _load_registry()["items"]:
+        if item.get("id") == target:
+            repo = item.get("github_repo", "")
+            if not _valid_github_repo(repo):
+                raise ValueError(f"Invalid or missing github_repo for '{target}': expected owner/repo")
+            return f"https://github.com/{repo}/releases/latest"
+    raise KeyError(f"Managed app not found: {target}")
+
+
 def _load_etag_cache() -> dict[str, dict[str, str]]:
     try:
         if _ETAG_CACHE_PATH.exists():
@@ -405,6 +423,8 @@ def _save_etag_cache(cache: dict[str, dict[str, str]]) -> None:
 
 
 def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
+    if not _valid_github_repo(repo):
+        return None
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "linux-manager/0.1"}
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()

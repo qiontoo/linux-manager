@@ -202,6 +202,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # gui
     sub.add_parser("gui", help="启动 Kirigami 6 桌面管理界面")
+    network = sub.add_parser("network", help="只读本机网络状态")
+    network_status_parser = network.add_subparsers(dest="network_cmd", required=True).add_parser("status")
+    network_status_parser.add_argument("--json", action="store_true", dest="json_flag")
 
     # power
     p_power = sub.add_parser("power", help="电源、散热、显示与独显状态管理")
@@ -328,6 +331,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_disc.add_argument("--dry-run", action="store_true")
     p_apps_disc.add_argument("--json", action="store_true", dest="json_flag")
 
+    release = apps_sub.add_parser("release", help="显示纳管软件的 GitHub 最新发布页")
+    release.add_argument("target")
+    release.add_argument("--json", action="store_true", dest="json_flag")
+
     p_apps_upd = apps_sub.add_parser("update", help="触发更新（apt / snap / flatpak / 纳管软件 ID）")
     p_apps_upd.add_argument("target")
     p_apps_upd.add_argument("--dry-run", action="store_true")
@@ -409,6 +416,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"纳管脚本/规则: 共 {summary['scripts_count']} 项（缺失 {summary['scripts_missing']} 项）")
                 print(f"重点纳管服务: {svc_active}/{summary['services_count']} 运行中")
                 print(f"重点纳管软件: 共 {summary['apps_count']} 项")
+            return 0
+
+        if args.command == "network":
+            from linux_mgr.modules.network.service import network_status
+
+            _emit(network_status(), as_json)
             return 0
 
         if args.command == "gui":
@@ -547,6 +560,12 @@ def main(argv: list[str] | None = None) -> int:
                     _emit(payload if as_json else f"已处理 {len(registered)} 个新发现软件。", as_json)
                 else:
                     _emit(discovered if as_json else _format_discover_text(discovered), as_json)
+                return 0
+            if args.apps_cmd == "release":
+                from linux_mgr.modules.apps.service import release_url
+
+                url = release_url(args.target)
+                _emit({"id": args.target, "url": url} if as_json else url, as_json)
                 return 0
             if args.apps_cmd == "update":
                 res = run_update(args.target, privilege_mode="cli", dry_run=args.dry_run)

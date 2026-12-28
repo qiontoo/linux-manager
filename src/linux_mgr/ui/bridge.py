@@ -6,7 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QDesktopServices
 
 from linux_mgr.core.config import load_config
 from linux_mgr.modules.power.service import (
@@ -32,6 +33,7 @@ from linux_mgr.modules.apps.service import (
     launch_app,
     list_apps,
     register_app,
+    release_url,
     run_update,
 )
 
@@ -479,6 +481,21 @@ class ManagerBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @pyqtSlot()
+    def registryChanged(self) -> None:
+        self._selected_id = ""
+        self._selected_service_key = ""
+        self._on_service_detail_ready("", {}, "")
+        self._on_detail_ready("", "", "")
+
+    @pyqtSlot(str)
+    def openRelease(self, target: str) -> None:
+        try:
+            if not QDesktopServices.openUrl(QUrl(release_url(target))):
+                self.toastMessage.emit("error", "无法打开默认浏览器")
+        except (ValueError, KeyError, OSError) as exc:
+            self.toastMessage.emit("error", str(exc))
+
     @pyqtSlot(str, str, str)
     def launchAppItem(self, target: str, desktop_id: str, launch_cmd: str) -> None:
         def worker() -> None:
@@ -610,6 +627,7 @@ class ManagerBridge(QObject):
                                 "name": m["name"],
                                 "group": "重点软件可更新",
                                 "source": "github",
+                                "github_repo": m["github_repo"],
                                 "version": f"{m['current_version']} -> {m['latest_version']}",
                                 "description": f"GitHub ({m['github_repo']}) 有新版本 {m['latest_version']}",
                                 "install_dir": "",

@@ -57,8 +57,24 @@ class TestCoreAndModules(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].id, rec.id)
 
-        rollback_backup(rec.id, dry_run=False)
+        rollback_backup(rec.id, dry_run=True)
+        self.assertEqual(len(list_backups()), 1)
+        self.assertEqual(sample.read_text(), "v2\n")
+        restored = rollback_backup(rec.id, dry_run=False)
         self.assertEqual(sample.read_text(encoding="utf-8"), "v1\n")
+        rollback_backup(restored["previous_backup_id"])
+        self.assertEqual(sample.read_text(), "v2\n")
+
+    def test_rollback_rejects_bad_snapshot(self) -> None:
+        sample = Path(self._tmp.name) / "config.toml"
+        sample.write_text("bad = [")
+        record = create_backup(sample)
+        sample.write_text("valid = true")
+        for identifier in (record.id, "../outside"):
+            with self.assertRaises(ValueError):
+                rollback_backup(identifier)
+        self.assertEqual(sample.read_text(), "valid = true")
+        self.assertEqual(len(list_backups()), 1)
 
     def test_scripts_registry_crud(self) -> None:
         ensure_initialized()
