@@ -25,6 +25,8 @@ MODE_240 = "2560x1600@240"
 MODE_60 = "2560x1600@60"
 MAINS_POLL_SECONDS = 0.25
 MAINS_DEBOUNCE_SECONDS = 0.5
+MODE_SETTLE_SECONDS = 1.5
+VERIFY_RETRY_DELAY_SECONDS = 1.5
 RECONNECT_SECONDS = 2.0
 
 Logger = Callable[[int, str], None]
@@ -38,7 +40,36 @@ def _log(level: int, message: str) -> None:
     syslog.syslog(level, message)
 
 
-def detect_internal_output(kscreen: str) -> str | None:
+def _extract_current_mode_name(output: dict[str, Any]) -> str | None:
+    current_id = output.get("currentModeId")
+    if current_id is None:
+        return None
+    current_id_str = str(current_id)
+    for mode in output.get("modes", []):
+        if isinstance(mode, dict) and str(mode.get("id")) == current_id_str:
+            name = mode.get("name")
+            if isinstance(name, str) and name:
+                return name
+    return None
+
+
+def _mode_matches(current_mode: str | None, target_mode: str) -> bool:
+    if not current_mode:
+        return False
+    if current_mode == target_mode:
+        return True
+    if "@" in current_mode and "@" in target_mode:
+        cur_res, cur_hz = current_mode.split("@", 1)
+        tgt_res, tgt_hz = target_mode.split("@", 1)
+        if cur_res == tgt_res:
+            try:
+                return round(float(cur_hz)) == round(float(tgt_hz))
+            except ValueError:
+                return False
+    return False
+
+
+def detect_internal_output_info(kscreen: str) -> tuple[str | None, str | None]:
     try:
         proc = subprocess.run(
             [kscreen, "-j"],
@@ -47,21 +78,27 @@ def detect_internal_output(kscreen: str) -> str | None:
             timeout=5,
         )
         if proc.returncode != 0:
-            return None
+            return None, None
         data = json.loads(proc.stdout)
     except Exception:
-        return None
-    fallback = None
+        return None, None
+    fallback: tuple[str, str | None] | None = None
     for out in data.get("outputs", []):
         name = out.get("name", "")
         if not name.startswith("eDP-"):
             continue
         if out.get("connected"):
+            mode_name = _extract_current_mode_name(out)
             if out.get("enabled"):
-                return name
+                return name, mode_name
             if fallback is None:
-                fallback = name
-    return fallback
+                fallback = (name, mode_name)
+    return fallback if fallback is not None else (None, None)
+
+
+def detect_internal_output(kscreen: str) -> str | None:
+    output_name, _ = detect_internal_output_info(kscreen)
+    return output_name
 
 
 def detect_output_driver(output_name: str, drm_root: Path = DRM_ROOT) -> str | None:
@@ -109,12 +146,14 @@ def set_refresh(
     logger: Logger = _log,
     *,
     drm_root: Path = DRM_ROOT,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    verify_retry_delay: float = VERIFY_RETRY_DELAY_SECONDS,
 ) -> str | None:
     kscreen = shutil.which("kscreen-doctor")
     if not kscreen:
         logger(syslog.LOG_WARNING, "kscreen-doctor not found")
         return None
-    output_name = detect_internal_output(kscreen)
+    output_name, prev_mode = detect_internal_output_info(kscreen)
     if not output_name:
         logger(syslog.LOG_WARNING, f"no connected eDP output for {mode_str}")
         return None
@@ -178,6 +217,55 @@ def set_refresh(
             f"({proc.returncode}): {detail}",
         )
         return None
+    if driver in NVIDIA_DRIVERS:
+        _, active_mode = detect_internal_output_info(kscreen)
+        if active_mode is not None and not _mode_matches(active_mode, mode_str):
+            logger(
+                syslog.LOG_WARNING,
+                f"display {output_name} stayed at {active_mode} instead of {mode_str}; "
+                f"waiting {verify_retry_delay:.1f}s and retrying",
+            )
+            if verify_retry_delay > 0:
+                sleep_fn(verify_retry_delay)
+            try:
+                retry_proc = subprocess.run(
+                    [kscreen, mode_arg],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except Exception as exc:
+                logger(
+                    syslog.LOG_WARNING,
+                    f"display {output_name} {mode_str} verify-retry raised: {exc}",
+                )
+                retry_proc = None
+            _, active_mode = detect_internal_output_info(kscreen)
+            if (
+                retry_proc is None
+                or retry_proc.returncode != 0
+                or (active_mode is not None and not _mode_matches(active_mode, mode_str))
+            ):
+                heal_mode = prev_mode or active_mode
+                logger(
+                    syslog.LOG_WARNING,
+                    f"display {output_name} failed to apply {mode_str} after retry; "
+                    f"healing with {heal_mode}",
+                )
+                if heal_mode:
+                    try:
+                        subprocess.run(
+                            [kscreen, f"output.{output_name}.mode.{heal_mode}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                    except Exception as exc:
+                        logger(
+                            syslog.LOG_WARNING,
+                            f"display {output_name} heal {heal_mode} failed: {exc}",
+                        )
+                return None
     return output_name
 
 
@@ -315,16 +403,21 @@ class DisplaySyncController:
         get_brightness_value: BrightnessReader = get_brightness,
         set_brightness_value: BrightnessWriter = set_brightness,
         logger: Logger = _log,
+        settle_seconds: float = 0.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._apply_display = apply_display
         self._get_brightness = get_brightness_value
         self._set_brightness = set_brightness_value
         self._logger = logger
+        self._settle_seconds = max(0.0, float(settle_seconds))
+        self._clock = clock
         self.mode: int | None = None
         self.mains_online: bool | None = None
         self._last_display_low_power: bool | None = None
         self._office_active: bool | None = None
         self._saved_brightness: int | None = None
+        self._pending_display_at: float | None = None
 
     def _desired_low_power(self) -> bool | None:
         if self.mains_online is False:
@@ -337,7 +430,6 @@ class DisplaySyncController:
         low_power = self._desired_low_power()
         if low_power is None or low_power == self._last_display_low_power:
             return False
-        self._last_display_low_power = low_power
         if low_power:
             mode_str, hdr_enabled = MODE_60, False
         else:
@@ -350,6 +442,8 @@ class DisplaySyncController:
                 syslog.LOG_WARNING,
                 f"display apply {mode_str} hdr={hdr_enabled} raised: {exc}",
             )
+        if output_name is not None:
+            self._last_display_low_power = low_power
         hdr_label = "on" if hdr_enabled else "off"
         self._logger(
             syslog.LOG_INFO,
@@ -357,6 +451,15 @@ class DisplaySyncController:
             f"{output_name or 'unknown'} {mode_str} + hdr={hdr_label}",
         )
         return True
+
+    def flush_pending_display(self, now: float | None = None) -> bool:
+        if self._pending_display_at is None:
+            return False
+        current = self._clock() if now is None else now
+        if current < self._pending_display_at:
+            return False
+        self._pending_display_at = None
+        return self._sync_display()
 
     def _sync_brightness(self) -> bool:
         office = self.mode == 2
@@ -385,13 +488,22 @@ class DisplaySyncController:
             return True
         return False
 
-    def set_mode(self, mode: int | str) -> bool:
+    def set_mode(self, mode: int | str, *, defer_display: bool = False) -> bool:
         try:
             parsed_mode = int(mode)
         except (TypeError, ValueError):
             return False
         self.mode = parsed_mode
-        display_changed = self._sync_display()
+        if defer_display and self._settle_seconds > 0:
+            desired = self._desired_low_power()
+            if desired is not None and desired != self._last_display_low_power:
+                self._pending_display_at = self._clock() + self._settle_seconds
+            else:
+                self._pending_display_at = None
+            display_changed = False
+        else:
+            self._pending_display_at = None
+            display_changed = self._sync_display()
         brightness_changed = self._sync_brightness()
         return display_changed or brightness_changed
 
@@ -399,6 +511,11 @@ class DisplaySyncController:
         if online is None:
             return False
         self.mains_online = bool(online)
+        if self._pending_display_at is not None:
+            desired = self._desired_low_power()
+            if desired is None or desired == self._last_display_low_power:
+                self._pending_display_at = None
+            return False
         return self._sync_display()
 
     def handle_message(self, msg: dict[str, Any]) -> bool:
@@ -407,11 +524,11 @@ class DisplaySyncController:
         if mtype == "FullStatus":
             if "mode" not in payload:
                 return False
-            return self.set_mode(payload["mode"])
+            return self.set_mode(payload["mode"], defer_display=False)
         if mtype == "ModeChanged":
             if not payload.get("success", True) or "mode" not in payload:
                 return False
-            return self.set_mode(payload["mode"])
+            return self.set_mode(payload["mode"], defer_display=True)
         return False
 
 
@@ -442,11 +559,13 @@ def _serve_connection(
     client.setblocking(False)
     while not stop_event.is_set():
         _poll_mains(controller, debouncer, reader, clock)
+        controller.flush_pending_display(clock())
         try:
             readable, _, _ = select.select([client], [], [], poll_seconds)
         except InterruptedError:
             continue
         if not readable:
+            controller.flush_pending_display(clock())
             continue
         try:
             chunk = client.recv(65536)
@@ -474,6 +593,7 @@ def _serve_connection(
                         if stable is not None:
                             controller.update_mains(stable)
                 controller.handle_message(msg)
+        controller.flush_pending_display(clock())
 
 
 def run_sync(
@@ -483,6 +603,7 @@ def run_sync(
     power_supply_root: Path = POWER_SUPPLY_ROOT,
     poll_seconds: float = MAINS_POLL_SECONDS,
     debounce_seconds: float = MAINS_DEBOUNCE_SECONDS,
+    mode_settle_seconds: float = MODE_SETTLE_SECONDS,
     reconnect_seconds: float = RECONNECT_SECONDS,
     controller: DisplaySyncController | None = None,
     reader: MainsReader | None = None,
@@ -493,7 +614,11 @@ def run_sync(
     mains_reader = reader or (lambda: read_mains_online(power_supply_root))
     initial = mains_reader()
     debouncer = MainsDebouncer(debounce_seconds, initial=initial)
-    sync = controller or DisplaySyncController(logger=logger)
+    sync = controller or DisplaySyncController(
+        logger=logger,
+        settle_seconds=mode_settle_seconds,
+        clock=clock,
+    )
     if initial is not None:
         sync.update_mains(initial)
 
@@ -522,6 +647,7 @@ def run_sync(
         deadline = clock() + reconnect_seconds
         while not stop.is_set():
             _poll_mains(sync, debouncer, mains_reader, clock)
+            sync.flush_pending_display(clock())
             remaining = deadline - clock()
             if remaining <= 0:
                 break

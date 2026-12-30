@@ -146,7 +146,109 @@ class TestDisplaySyncHelpers(unittest.TestCase):
         self.assertEqual(out240, "eDP-2")
         self.assertEqual(out60, "eDP-2")
         self.assertEqual(calls[1], ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@240"])
-        self.assertEqual(calls[3], ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@60"])
+        self.assertEqual(calls[4], ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@60"])
+
+    def test_set_refresh_on_nvidia_retries_when_mode_did_not_apply(self) -> None:
+        def payload(mode_id: str) -> FakeProcess:
+            return FakeProcess(
+                stdout=json.dumps(
+                    {
+                        "outputs": [
+                            {
+                                "name": "eDP-2",
+                                "connected": True,
+                                "enabled": True,
+                                "currentModeId": mode_id,
+                                "modes": [
+                                    {"id": "1", "name": "2560x1600@60"},
+                                    {"id": "3", "name": "2560x1600@240"},
+                                ],
+                            }
+                        ]
+                    }
+                )
+            )
+
+        queries = [payload("1"), payload("1"), payload("3")]
+        calls: list[list[str]] = []
+        sleeps: list[float] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            if args[-1] == "-j":
+                return queries.pop(0)
+            return FakeProcess()
+
+        with (
+            patch.object(ds.shutil, "which", return_value="/usr/bin/kscreen-doctor"),
+            patch.object(ds, "detect_output_driver", return_value="nvidia"),
+            patch.object(ds.subprocess, "run", side_effect=fake_run),
+        ):
+            out = ds.set_refresh(
+                ds.MODE_240,
+                True,
+                logger=lambda *_: None,
+                sleep_fn=sleeps.append,
+                verify_retry_delay=1.5,
+            )
+
+        self.assertEqual(out, "eDP-2")
+        self.assertEqual(sleeps, [1.5])
+        self.assertEqual(
+            [c for c in calls if c[-1] != "-j"],
+            [
+                ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@240"],
+                ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@240"],
+            ],
+        )
+
+    def test_set_refresh_on_nvidia_heals_previous_mode_if_retry_still_stuck(self) -> None:
+        stuck = FakeProcess(
+            stdout=json.dumps(
+                {
+                    "outputs": [
+                        {
+                            "name": "eDP-2",
+                            "connected": True,
+                            "enabled": True,
+                            "currentModeId": "1",
+                            "modes": [
+                                {"id": "1", "name": "2560x1600@60"},
+                                {"id": "3", "name": "2560x1600@240"},
+                            ],
+                        }
+                    ]
+                }
+            )
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return stuck if args[-1] == "-j" else FakeProcess()
+
+        with (
+            patch.object(ds.shutil, "which", return_value="/usr/bin/kscreen-doctor"),
+            patch.object(ds, "detect_output_driver", return_value="nvidia"),
+            patch.object(ds.subprocess, "run", side_effect=fake_run),
+        ):
+            out = ds.set_refresh(
+                ds.MODE_240,
+                True,
+                logger=lambda *_: None,
+                sleep_fn=lambda _: None,
+                verify_retry_delay=1.5,
+            )
+
+        self.assertIsNone(out)
+        self.assertEqual(
+            [c for c in calls if c[-1] != "-j"],
+            [
+                ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@240"],
+                ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@240"],
+                ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@60"],
+            ],
+        )
 
     def test_set_refresh_falls_back_to_mode_only_when_hdr_call_fails(self) -> None:
         query = FakeProcess(
@@ -400,6 +502,34 @@ class TestDisplaySyncController(unittest.TestCase):
 
     def test_module_exposes_standalone_main(self) -> None:
         self.assertTrue(callable(ds.main))
+
+    def test_mode_changed_waits_for_settle_delay_and_coalesces_rapid_switches(self) -> None:
+        now = [10.0]
+        displays: list[tuple[str, bool]] = []
+        controller = ds.DisplaySyncController(
+            apply_display=lambda mode, hdr: (displays.append((mode, hdr)) or "eDP-2"),
+            get_brightness_value=lambda: (None, None),
+            set_brightness_value=lambda value: True,
+            logger=lambda *_: None,
+            settle_seconds=1.5,
+            clock=lambda: now[0],
+        )
+        controller.update_mains(True)
+        controller.handle_message({"type": "FullStatus", "payload": {"mode": 2}})
+        self.assertEqual(displays, [(ds.MODE_60, False)])
+
+        # Rapid ModeChanged 2 -> 0 -> 1 should defer and coalesce until 1.5s after last change.
+        controller.handle_message({"type": "ModeChanged", "payload": {"mode": 0, "success": True}})
+        now[0] = 10.8
+        self.assertFalse(controller.flush_pending_display())
+        controller.handle_message({"type": "ModeChanged", "payload": {"mode": 1, "success": True}})
+        now[0] = 12.0
+        self.assertFalse(controller.flush_pending_display())
+        self.assertEqual(displays, [(ds.MODE_60, False)])
+
+        now[0] = 12.3
+        self.assertTrue(controller.flush_pending_display())
+        self.assertEqual(displays, [(ds.MODE_60, False), (ds.MODE_240, True)])
 
 
 class TestRunSyncSimulation(unittest.TestCase):
