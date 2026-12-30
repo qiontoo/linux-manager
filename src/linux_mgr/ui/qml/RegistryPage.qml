@@ -28,8 +28,50 @@ Kirigami.Page {
         anchors.fill: parent
         spacing: Kirigami.Units.smallSpacing
 
+        Kirigami.AbstractCard {
+            Layout.fillWidth: true
+            contentItem: RowLayout {
+                spacing: 8
+                Kirigami.Heading {
+                    level: 2
+                    Layout.fillWidth: true
+                    text: "配置与备份"
+                }
+                Rectangle {
+                    radius: 10
+                    implicitHeight: 24
+                    implicitWidth: regCountLbl.implicitWidth + 16
+                    color: Qt.rgba(0.24, 0.68, 0.91, 0.14)
+                    Controls.Label {
+                        id: regCountLbl
+                        anchors.centerIn: parent
+                        font.bold: true
+                        font.pixelSize: 11
+                        color: "#2ea3d6"
+                        text: (page.backups ? "快照" : page.scripts ? "脚本" : "服务") + " · " + entries.count
+                    }
+                }
+                Controls.Button {
+                    visible: !page.backups
+                    text: "新增"
+                    icon.name: "list-add"
+                    highlighted: true
+                    onClicked: editor.edit({})
+                }
+                Controls.ToolButton {
+                    text: "刷新列表"
+                    icon.name: "view-refresh"
+                    display: Controls.AbstractButton.IconOnly
+                    Controls.ToolTip.visible: hovered
+                    Controls.ToolTip.text: text
+                    onClicked: page.reload()
+                }
+            }
+        }
+
         RowLayout {
             Layout.fillWidth: true
+            spacing: 6
             Repeater {
                 model: [
                     { key: "scripts", label: "脚本" },
@@ -48,29 +90,6 @@ Kirigami.Page {
                         entries.positionViewAtBeginning()
                     }
                 }
-            }
-            Controls.ToolButton {
-                text: "刷新列表"
-                icon.name: "view-refresh"
-                display: Controls.AbstractButton.IconOnly
-                Controls.ToolTip.visible: hovered
-                Controls.ToolTip.text: text
-                onClicked: page.reload()
-            }
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            Kirigami.Heading {
-                level: 3
-                Layout.fillWidth: true
-                text: (page.backups ? "快照列表" : page.scripts ? "脚本与规则" : "系统服务") + " · " + entries.count
-            }
-            Controls.Button {
-                visible: !page.backups
-                text: "新增"
-                icon.name: "list-add"
-                onClicked: editor.edit({})
             }
         }
 
@@ -92,11 +111,32 @@ Kirigami.Page {
             boundsBehavior: Flickable.StopAtBounds
             Controls.ScrollBar.vertical: Controls.ScrollBar { id: bar }
 
-            delegate: Kirigami.Card {
+            delegate: Rectangle {
                 id: card
                 required property var modelData
-                width: Math.max(0, entries.width - bar.implicitWidth)
-                contentItem: RowLayout {
+                width: Math.max(0, entries.width - bar.implicitWidth - 2)
+                implicitHeight: cardRow.implicitHeight + 20
+                radius: 9
+                color: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.80)
+                border.width: 1
+                border.color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.10)
+
+                RowLayout {
+                    id: cardRow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    spacing: 10
+
+                    Rectangle {
+                        width: 6
+                        height: 36
+                        radius: 3
+                        color: page.backups ? "#e08a1e" : (page.scripts ? "#3b82f6" : "#2eb860")
+                    }
+
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
@@ -113,7 +153,8 @@ Kirigami.Page {
                         Controls.Label {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            opacity: 0.7
+                            opacity: 0.65
+                            font.pixelSize: 11
                             textFormat: Text.PlainText
                             elide: Text.ElideMiddle
                             text: page.backups ? (card.modelData.created_at || "") : card.modelData.id || ""
@@ -121,7 +162,8 @@ Kirigami.Page {
                         Controls.Label {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            opacity: 0.7
+                            opacity: 0.65
+                            font.pixelSize: 11
                             textFormat: Text.PlainText
                             elide: Text.ElideMiddle
                             text: (page.backups ? card.modelData.reason : page.scripts ? card.modelData.path

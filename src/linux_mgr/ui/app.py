@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
-from PyQt6.QtCore import QUrl
-from PyQt6.QtGui import QGuiApplication, QIcon
+from PyQt6.QtCore import QObject, QUrl, QLockFile, QTimer, QStandardPaths
+from PyQt6.QtGui import QIcon, QWindow
+from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
+
+from linux_mgr.modules.power.global_gpu import VARS
+from linux_mgr.ui.resident import Resident
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtQml import QQmlApplicationEngine
 
 from linux_mgr.core.config import ensure_initialized
@@ -14,37 +20,123 @@ from linux_mgr.ui.network_bridge import NetworkBridge
 from linux_mgr.ui.registry_bridge import RegistryBridge
 
 
-def launch_gui() -> int:
-    ensure_initialized()
-    os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "org.kde.desktop")
+class SingleInstanceGuard:
+    """Ensure only one Linux管理 window runs per user and reactivate it on relaunch."""
 
-    app = QGuiApplication(sys.argv)
+    def __init__(self, server_name: str | None = None) -> None:
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        self.server_name = server_name or f"linux-manager-{uid}"
+        self._server: QLocalServer | None = None
+        self._on_activate: Callable[[], None] | None = None
+
+    def try_activate_existing(self, timeout_ms: int = 250, *, hidden=False) -> bool:
+        socket = QLocalSocket()
+        socket.connectToServer(self.server_name)
+        if not socket.waitForConnected(timeout_ms):
+            return False
+        socket.write(b"PING\n" if hidden else b"ACTIVATE\n")
+        socket.waitForBytesWritten(timeout_ms)
+        socket.disconnectFromServer()
+        return True
+
+    def start_server(self, on_activate: Callable[[], None], parent: QObject | None = None) -> bool:
+        self._on_activate = on_activate
+        QLocalServer.removeServer(self.server_name)
+        server = QLocalServer(parent)
+        server.newConnection.connect(self._handle_new_connection)
+        if not server.listen(self.server_name):
+            return False
+        self._server = server
+        return True
+
+    def _handle_new_connection(self) -> None:
+        if self._server is None:
+            return
+        activate = False
+        while self._server.hasPendingConnections():
+            client = self._server.nextPendingConnection()
+            if client is not None:
+                if client.bytesAvailable() > 0 or client.waitForReadyRead(100):
+                    activate |= bytes(client.readAll()).strip() == b"ACTIVATE"
+                client.disconnectFromServer()
+                client.deleteLater()
+        if activate and self._on_activate is not None:
+            self._on_activate()
+
+    def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+        QLocalServer.removeServer(self.server_name)
+
+
+def launch_gui(hidden: bool = False) -> int:
+    ensure_initialized()
+    # A resident controller must not inherit NVIDIA offload from the launching app.
+    for key in VARS:
+        os.environ.pop(key, None)
+    os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "org.kde.desktop")
+    app = QApplication(sys.argv)
+    guard = SingleInstanceGuard()
+    runtime = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
+    lock = QLockFile(str(Path(runtime) / "linux-manager.lock"))
+    if not lock.tryLock(2000):
+        return 1
+    if guard.try_activate_existing(hidden=hidden):
+        return 0
     app.setApplicationName("linux-manager")
     app.setApplicationDisplayName("Linux管理")
     app.setDesktopFileName("linux-manager")
     icon_path = Path(__file__).resolve().parents[3] / "assets" / "linux-manager.svg"
-    icon = QIcon.fromTheme("linux-manager")
-    if icon.isNull() and icon_path.exists():
-        icon = QIcon(str(icon_path))
-    if not icon.isNull():
-        app.setWindowIcon(icon)
-    app.setQuitOnLastWindowClosed(True)
-
-    engine = QQmlApplicationEngine()
+    icon = QIcon.fromTheme("linux-manager", QIcon(str(icon_path)))
+    app.setWindowIcon(icon)
+    app.setQuitOnLastWindowClosed(False)
     bridge = ManagerBridge()
-    network = NetworkBridge()
-    registry = RegistryBridge()
-    registry.changed.connect(bridge.registryChanged)
-    engine.rootContext().setContextProperty("networkBridge", network)
-    engine.rootContext().setContextProperty("registryBridge", registry)
-    engine.rootContext().setContextProperty("managerBridge", bridge)
-    app.aboutToQuit.connect(bridge.shutdown)
+    engine = None
+    root = None
 
-    qml_path = Path(__file__).resolve().parent / "qml" / "Main.qml"
-    engine.load(QUrl.fromLocalFile(str(qml_path)))
+    def activate(tab=None):
+        nonlocal engine, root
+        if root is None:
+            engine = QQmlApplicationEngine(app)
+            registry = RegistryBridge(engine)
+            registry.changed.connect(bridge.registryChanged)
+            context = engine.rootContext()
+            context.setContextProperty("networkBridge", NetworkBridge(engine))
+            context.setContextProperty("registryBridge", registry)
+            context.setContextProperty("managerBridge", bridge)
+            context.setContextProperty("resident", resident)
+            engine.load(QUrl.fromLocalFile(str(Path(__file__).parent / "qml" / "Main.qml")))
+            if not engine.rootObjects():
+                resident.log("error", "窗口加载失败，请检查 Linux管理 日志")
+                engine.deleteLater()
+                return
+            root = engine.rootObjects()[0]
+            root.visibilityChanged.connect(lambda v: bridge.set_foreground(
+                v not in (QWindow.Visibility.Hidden, QWindow.Visibility.Minimized)))
+            if root.isVisible():
+                bridge.set_foreground(True)
+        if tab is not None:
+            root.setProperty("currentTab", tab)
+        if root.visibility() == QWindow.Visibility.Minimized:
+            root.showNormal()
+        else:
+            root.show()
+        if app.platformName() not in ("wayland", "offscreen"):
+            root.raise_()
+        root.requestActivate()
 
-    if not engine.rootObjects():
-        bridge.shutdown()
+    resident = Resident(app, icon, bridge, activate)
+    if not guard.start_server(activate, parent=app):
         return 1
-
-    return app.exec()
+    lock.unlock()
+    app.aboutToQuit.connect(guard.close)
+    app.aboutToQuit.connect(bridge.shutdown)
+    if not hidden:
+        activate()
+    else:
+        QTimer.singleShot(15000, lambda: None if QSystemTrayIcon.isSystemTrayAvailable() else activate())
+    result = app.exec()
+    if root is not None:
+        root.hide()
+    return result

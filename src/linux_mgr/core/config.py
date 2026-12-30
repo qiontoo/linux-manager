@@ -11,7 +11,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "general": {
         "poll_interval_ms": 2000,
         "max_backups": 30,
-        "exit_on_close": True,
+        "exit_on_close": False,
     },
     "power": {
         "rmechrevo_socket": "/run/rmechrevo/daemon.sock",
@@ -32,7 +32,7 @@ def default_scripts_registry() -> dict[str, Any]:
                 "group": "电源与散热",
                 "kind": "script",
                 "path": f"{home}/.local/bin/rmechrevo-power",
-                "description": "KDE 电源模式变更时同步切换机身模式与刷新率",
+                "description": "手动电源模式切换脚本（插拔电自动切换已由 Linux管理托盘接管）",
                 "tags": ["power", "rmechrevo"],
             },
             {
@@ -45,15 +45,6 @@ def default_scripts_registry() -> dict[str, Any]:
                 "scope": "user",
                 "description": "随机身模式自动同步屏幕刷新率与亮度",
                 "tags": ["power", "display", "rmechrevo"],
-            },
-            {
-                "id": "rmechrevo-tray",
-                "name": "RMechrevo 托盘启动脚本",
-                "group": "电源与散热",
-                "kind": "script",
-                "path": f"{home}/.local/bin/rmechrevo-tray",
-                "description": "启动 RMechrevo 状态栏控制组件",
-                "tags": ["power", "rmechrevo"],
             },
             {
                 "id": "sunshine-scale",
@@ -303,6 +294,8 @@ def default_apps_registry() -> dict[str, Any]:
                 "install_dir": "/usr/bin",
                 "version_cmd": "dpkg-query -W -f='${Version}' tailscale 2>/dev/null || true",
                 "github_repo": "tailscale/tailscale",
+                "update_cmd": "tailscale update --yes",
+                "update_privileged": True,
                 "description": "Tailscale 异地虚拟局域网客户端 (.deb)",
             },
             {
@@ -344,10 +337,9 @@ def default_apps_registry() -> dict[str, Any]:
                 "group": "系统与串流",
                 "source": "deb",
                 "install_dir": "/usr/bin",
-                "desktop_id": "rmechrevo.desktop",
                 "version_cmd": "dpkg-query -W -f='${Version}' rmechrevo 2>/dev/null || true",
                 "github_repo": "Aut520/rmechrevo",
-                "description": "机械革命机身控制中心与守护进程 (.deb)",
+                "description": "机械革命底层硬件守护进程与驱动包 (.deb，桌面托盘已由 Linux管理接管)",
             },
             {
                 "id": "sunshine",

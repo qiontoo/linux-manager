@@ -10,11 +10,16 @@ from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSl
 from PyQt6.QtGui import QDesktopServices
 
 from linux_mgr.core.config import load_config
+from linux_mgr.modules.power.cleanup import run_cleanup, scan_cleanup_targets
 from linux_mgr.modules.power.service import (
+    apply_scene_preset,
     get_power_snapshot,
+    reboot_to_windows,
+    set_battery_limit_mode,
     set_cpu_boost,
     set_refresh_rate,
     switch_chassis_mode,
+    terminate_process,
 )
 from linux_mgr.modules.scripts.service import (
     list_items as list_script_items,
@@ -30,6 +35,8 @@ from linux_mgr.modules.services.service import (
 from linux_mgr.modules.apps.service import (
     check_updates,
     discover_unmanaged_apps,
+    fetch_release_notes,
+    fold_apt_updates,
     launch_app,
     list_apps,
     register_app,
@@ -49,8 +56,11 @@ class ManagerBridge(QObject):
     appsChanged = pyqtSignal()
     updatesLogChanged = pyqtSignal()
     updateStatusChanged = pyqtSignal()
+    updateProgressChanged = pyqtSignal()
     availableUpdatesChanged = pyqtSignal()
     discoveredAppsChanged = pyqtSignal()
+    cleanupChanged = pyqtSignal()
+    _cleanupReady = pyqtSignal(object)
     _checkFinished = pyqtSignal(str)
     toastMessage = pyqtSignal(str, str)  # (level, message)
     _powerPayloadReady = pyqtSignal(object)
@@ -63,6 +73,9 @@ class ManagerBridge(QObject):
     _availableUpdatesReady = pyqtSignal(object)
     _discoveredAppsReady = pyqtSignal(object)
     _appsMutationDone = pyqtSignal(str, str)  # (level, message)
+    _updateProgressReady = pyqtSignal(object)
+    _releaseNotesReady = pyqtSignal(str, str)  # (app_id, text)
+    _updateRunFinished = pyqtSignal(str, str, bool)  # (level, message, refresh)
     _actionFinished = pyqtSignal(str, str, bool)  # (level, message, should_refresh)
     _serviceActionFinished = pyqtSignal(str, str, str, str)  # (level, message, target, scope)
 
@@ -71,6 +84,8 @@ class ManagerBridge(QObject):
         cfg = load_config()
         self._poll_ms = int(cfg["general"].get("poll_interval_ms", 2000))
         self._power: dict[str, Any] = {}
+        self._power_history: dict[str, list[float]] = {"cpu": [], "memory": [], "igpu": [], "temp": []}
+        self._history_limit: int = 30
         self._scripts: list[dict[str, Any]] = []
         self._selected_id: str = ""
         self._selected_content: str = ""
@@ -86,10 +101,29 @@ class ManagerBridge(QObject):
         self._discovered_apps: list[dict[str, Any]] = []
         self._discovering_apps = False
         self._updates_log: str = "正在自动检查更新（APT / Snap / Flatpak / 重点软件 GitHub 版本）..."
+        self._summary_updates_log: str = self._updates_log
+        self._live_log_lines: list[str] = []
         self._polling_power = False
         self._checking_updates = False
+        self._updating_target = ""
+        self._loading_release_notes = False
+        self._requested_notes_id = ""
         self._update_status = ""
+        self._update_progress: dict[str, Any] = {
+            "active": False,
+            "target": "",
+            "stage": "",
+            "percent": 0.0,
+            "detail": "",
+        }
+        self._cleanup_data: dict[str, Any] = {"items": [], "total_mb": 0.0, "top_home_dirs": []}
+        self._scanning_cleanup = False
+        self._running_cleanup = False
+        self._cleanupReady.connect(self._on_cleanup_ready)
         self._checkFinished.connect(self._finish_check)
+        self._updateProgressReady.connect(self._on_update_progress)
+        self._releaseNotesReady.connect(self._on_release_notes_ready)
+        self._updateRunFinished.connect(self._on_update_run_finished)
         self._closing = False
 
         self._powerPayloadReady.connect(self._on_power_ready)
@@ -108,13 +142,27 @@ class ManagerBridge(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(max(1000, self._poll_ms))
         self._timer.timeout.connect(self.refreshPower)
-        self._timer.start()
+        self._started = False
 
+    def set_foreground(self, visible: bool) -> None:
+        if self._closing:
+            return
+        if not visible:
+            self._timer.stop()
+            return
+        self._timer.start()
         self.refreshPower()
+        if self._started:
+            return
+        self._started = True
         self.refreshScripts()
         self.refreshApps("managed")
         self.discoverApps()
         self._start_update_check("all", notify_if_clean=False)
+
+    @property
+    def is_foreground(self) -> bool:
+        return self._timer.isActive()
 
     def shutdown(self) -> None:
         self._closing = True
@@ -124,6 +172,10 @@ class ManagerBridge(QObject):
     @pyqtProperty("QVariantMap", notify=powerChanged)
     def powerData(self) -> dict[str, Any]:
         return self._power
+
+    @pyqtProperty("QVariantMap", notify=powerChanged)
+    def powerHistory(self) -> dict[str, list[float]]:
+        return self._power_history
 
     @pyqtProperty("QVariantList", notify=scriptsChanged)
     def scriptsData(self) -> list[dict[str, Any]]:
@@ -182,17 +234,35 @@ class ManagerBridge(QObject):
         def worker() -> None:
             try:
                 snap = get_power_snapshot(include_display=True)
-                self._powerPayloadReady.emit(snap)
+                if not self._closing:
+                    self._powerPayloadReady.emit(snap)
             except Exception as exc:
-                self._actionFinished.emit("error", f"刷新电源数据失败: {exc}", False)
+                if not self._closing:
+                    self._actionFinished.emit("error", f"刷新电源数据失败: {exc}", False)
             finally:
                 self._polling_power = False
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _append_history(self, key: str, value: Any) -> None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            series = list(self._power_history.get(key, []))
+            series.append(float(value))
+            if len(series) > self._history_limit:
+                series = series[-self._history_limit :]
+            self._power_history[key] = series
+
     @pyqtSlot(object)
     def _on_power_ready(self, snap: dict[str, Any]) -> None:
         self._power = snap
+        cpu_val = (snap.get("cpu") or {}).get("usage_percent")
+        mem_val = (snap.get("memory") or {}).get("used_percent")
+        igpu_val = (snap.get("igpu") or {}).get("usage_percent")
+        temp_val = (snap.get("sensors") or {}).get("cpu_temp_c")
+        self._append_history("cpu", cpu_val)
+        self._append_history("memory", mem_val)
+        self._append_history("igpu", igpu_val)
+        self._append_history("temp", temp_val)
         self.powerChanged.emit()
 
     @pyqtSlot()
@@ -246,15 +316,58 @@ class ManagerBridge(QObject):
     @pyqtSlot(str, str, bool)
     def _on_action_finished(self, level: str, message: str, should_refresh: bool) -> None:
         self.toastMessage.emit(level, message)
-        if should_refresh:
+        if should_refresh and self._timer.isActive():
             self.refreshPower()
+
+    @pyqtSlot(result="QVariantList")
+    def gpuChoices(self):
+        from linux_mgr.modules.power import gpu, global_gpu
+        return global_gpu.choices(gpu.APPS)
+
+    @pyqtSlot(str, str)
+    def gpuRoute(self, key: str, mode: str) -> None:
+        from linux_mgr.modules.power import gpu
+        try:
+            gpu.route(key, mode)
+            self.refreshPower()
+            self.toastMessage.emit("info","已更新例外名单，下次启动应用时生效")
+        except Exception as exc:
+            self.toastMessage.emit("error", str(exc))
+
+    @pyqtSlot(str, bool)
+    def gpuPolicy(self, key: str, enabled: bool) -> None:
+        from linux_mgr.modules.power import gpu
+        try:
+            gpu.configure(key, enabled)
+            self.refreshPower()
+            message = "已更新桌面策略，切换时任务栏会短暂重载" if key == "plasma" else "下次启动应用时生效"
+            if key.startswith("restart_"):
+                message = "下次切换显卡时自动重启" if enabled else "自动重启已关闭"
+            if key == "global":
+                message = "全局显卡调度已开启" if enabled else "已恢复原有应用调度，保留例外名单"
+            self.toastMessage.emit("info", message)
+        except Exception as exc:
+            self.toastMessage.emit("error", str(exc))
+
+    @pyqtSlot(str, "QVariantMap")
+    def hardwareAction(self, action: str, payload: dict) -> None:
+        def worker():
+            try:
+                from linux_mgr.modules.power import hardware, tuning
+                module = tuning if action.startswith("tuning_") else hardware
+                message = module.execute(action, payload)
+                self._actionFinished.emit("info", message, True)
+            except Exception as exc:
+                self._actionFinished.emit("error", f"硬件设置失败 · {exc}", True)
+        threading.Thread(target=worker, daemon=True).start()
 
     @pyqtSlot(str)
     def setChassisMode(self, mode: str) -> None:
         def worker() -> None:
             try:
                 res = switch_chassis_mode(mode, dry_run=False)
-                self._actionFinished.emit("info", f"机身模式已切换: {res['mode']} ({res['status']})", True)
+                from linux_mgr.modules.power.rmechrevo import MODE_ID_TO_LABEL
+                self._actionFinished.emit("info", MODE_ID_TO_LABEL[res["mode_id"]], True)
             except Exception as exc:
                 self._actionFinished.emit("error", f"切换模式失败: {exc}", False)
 
@@ -268,6 +381,124 @@ class ManagerBridge(QObject):
                 self._actionFinished.emit("info", f"刷新率已切换为 {res['mode']}", True)
             except Exception as exc:
                 self._actionFinished.emit("error", f"切换刷新率失败: {exc}", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtProperty("QVariantMap", notify=cleanupChanged)
+    def cleanupData(self) -> dict[str, Any]:
+        return self._cleanup_data
+
+    @pyqtProperty(bool, notify=cleanupChanged)
+    def scanningCleanup(self) -> bool:
+        return self._scanning_cleanup
+
+    @pyqtProperty(bool, notify=cleanupChanged)
+    def runningCleanup(self) -> bool:
+        return self._running_cleanup
+
+    @pyqtSlot(object)
+    def _on_cleanup_ready(self, data: dict[str, Any]) -> None:
+        self._cleanup_data = data
+        self._scanning_cleanup = False
+        self.cleanupChanged.emit()
+
+    @pyqtSlot()
+    def scanCleanup(self) -> None:
+        if self._scanning_cleanup:
+            return
+        self._scanning_cleanup = True
+        self.cleanupChanged.emit()
+
+        def worker() -> None:
+            try:
+                data = scan_cleanup_targets()
+                if not self._closing:
+                    self._cleanupReady.emit(data)
+            except Exception as exc:
+                self._scanning_cleanup = False
+                if not self._closing:
+                    self._cleanupReady.emit({"items": [], "total_mb": 0.0, "top_home_dirs": []})
+                    self._actionFinished.emit("error", f"扫描空间失败: {exc}", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot("QVariantList")
+    def runCleanup(self, targets: list[Any]) -> None:
+        if self._running_cleanup:
+            return
+        chosen = [str(t) for t in (targets or []) if t]
+        if not chosen:
+            self.toastMessage.emit("error", "请先勾选至少一项清理内容")
+            return
+        self._running_cleanup = True
+        self.cleanupChanged.emit()
+
+        def worker() -> None:
+            try:
+                res = run_cleanup(chosen, privilege_mode="gui", dry_run=False)
+                freed = res.get("freed_mb", 0.0)
+                errs = res.get("errors") or []
+                msg = f"已清理 {len(res.get('cleaned', []))} 项，释放约 {freed} MiB"
+                if errs:
+                    msg += f"（部分失败：{errs[0]}）"
+                if not self._closing:
+                    self._actionFinished.emit("info" if not errs else "error", msg, True)
+            except Exception as exc:
+                if not self._closing:
+                    self._actionFinished.emit("error", f"清理失败: {exc}", False)
+            finally:
+                self._running_cleanup = False
+                if not self._closing:
+                    self.scanCleanup()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(str)
+    def applyScenePreset(self, scene: str) -> None:
+        def worker() -> None:
+            try:
+                res = apply_scene_preset(scene, privilege_mode="gui", dry_run=False)
+                if res.get("ok"):
+                    self._actionFinished.emit("info", f"已切换至「{res['label']}」场景", True)
+                else:
+                    errs = "; ".join(res.get("errors") or [])
+                    self._actionFinished.emit("error", f"「{res['label']}」部分生效: {errs}", True)
+            except Exception as exc:
+                self._actionFinished.emit("error", f"切换场景失败: {exc}", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(int)
+    def setBatteryLimit(self, mode: int) -> None:
+        labels = {0: "充满 100%", 1: "养护 80%", 2: "长效 60%"}
+
+        def worker() -> None:
+            try:
+                set_battery_limit_mode(int(mode), dry_run=False)
+                self._actionFinished.emit("info", f"充电上限已设为: {labels.get(int(mode), mode)}", True)
+            except Exception as exc:
+                self._actionFinished.emit("error", f"设置充电上限失败: {exc}", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot()
+    def rebootToWindows(self) -> None:
+        def worker() -> None:
+            try:
+                reboot_to_windows(privilege_mode="gui", dry_run=False)
+            except Exception as exc:
+                self._actionFinished.emit("error", f"重启进 Windows 失败: {exc}", False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(int)
+    def terminateProcess(self, pid: int) -> None:
+        def worker() -> None:
+            try:
+                terminate_process(int(pid), dry_run=False)
+                self._actionFinished.emit("info", f"已发送结束信号 (PID {pid})", True)
+            except Exception as exc:
+                self._actionFinished.emit("error", f"结束进程失败: {exc}", False)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -489,6 +720,15 @@ class ManagerBridge(QObject):
         self._on_detail_ready("", "", "")
 
     @pyqtSlot(str)
+    def openUrl(self, url: str) -> None:
+        clean = (url or "").strip()
+        if not clean.startswith(("https://", "http://")):
+            self.toastMessage.emit("error", "无效的网页链接")
+            return
+        if not QDesktopServices.openUrl(QUrl(clean)):
+            self.toastMessage.emit("error", "无法打开默认浏览器")
+
+    @pyqtSlot(str)
     def openRelease(self, target: str) -> None:
         try:
             if not QDesktopServices.openUrl(QUrl(release_url(target))):
@@ -511,9 +751,60 @@ class ManagerBridge(QObject):
     def checkingUpdates(self) -> bool:
         return self._checking_updates
 
+    @pyqtProperty(bool, notify=updateStatusChanged)
+    def loadingReleaseNotes(self) -> bool:
+        return self._loading_release_notes
+
+    @pyqtProperty(str, notify=updateStatusChanged)
+    def updatingTarget(self) -> str:
+        return self._updating_target
+
+    @pyqtProperty("QVariantMap", notify=updateProgressChanged)
+    def updateProgress(self) -> dict[str, Any]:
+        return self._update_progress
+
     @pyqtProperty(str, notify=updateStatusChanged)
     def updateStatus(self) -> str:
         return self._update_status
+
+    @pyqtSlot()
+    def showUpdatesSummary(self) -> None:
+        if self._updating_target:
+            return
+        self._requested_notes_id = ""
+        self._updates_log = self._summary_updates_log
+        self.updatesLogChanged.emit()
+
+    @pyqtSlot(str)
+    def loadReleaseNotes(self, target: str) -> None:
+        if not target or self._updating_target:
+            return
+        self._requested_notes_id = target
+        self._loading_release_notes = True
+        self.updateStatusChanged.emit()
+        self._updates_log = f"正在从 GitHub 拉取 {target} 的最新更新内容..."
+        self.updatesLogChanged.emit()
+
+        def worker() -> None:
+            try:
+                notes = fetch_release_notes(target, use_cache=True)
+                text = notes.get("formatted") or "（无更新说明）"
+            except Exception as exc:
+                text = f"无法拉取 {target} 的更新内容: {exc}"
+            if not self._closing:
+                self._releaseNotesReady.emit(target, text)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(str, str)
+    def _on_release_notes_ready(self, app_id: str, text: str) -> None:
+        if app_id != self._requested_notes_id:
+            return
+        self._loading_release_notes = False
+        self.updateStatusChanged.emit()
+        if not self._updating_target:
+            self._updates_log = text
+            self.updatesLogChanged.emit()
 
     @pyqtSlot(str)
     def _finish_check(self, status: str) -> None:
@@ -580,19 +871,7 @@ class ManagerBridge(QObject):
                         lines.append(f"  - {m['name']}: 本地 {m['current_version']} | {m['update_note']}")
 
                 unified_updates: list[dict[str, Any]] = []
-                for item in report["apt_upgradable"]:
-                    unified_updates.append(
-                        {
-                            "id": item["id"],
-                            "name": item["name"],
-                            "group": "APT 可更新",
-                            "source": "apt",
-                            "version": item.get("description", ""),
-                            "description": f"APT 包可更新：{item.get('description', '')}",
-                            "install_dir": "/usr/bin",
-                            "update_target": "apt",
-                        }
-                    )
+                unified_updates.extend(fold_apt_updates(report["apt_upgradable"]))
                 for item in report["snap_updates"]:
                     unified_updates.append(
                         {
@@ -600,9 +879,11 @@ class ManagerBridge(QObject):
                             "name": item["name"],
                             "group": "Snap 可更新",
                             "source": "snap",
+                            "icon": "package-x-generic",
                             "version": f"-> {item['latest_version']}",
                             "description": f"Snap 可刷新到 {item['latest_version']}",
                             "install_dir": f"/snap/{item['name']}/current",
+                            "can_auto_update": True,
                             "update_target": "snap",
                         }
                     )
@@ -613,33 +894,44 @@ class ManagerBridge(QObject):
                             "name": item["name"],
                             "group": "Flatpak 可更新",
                             "source": "flatpak",
+                            "icon": "package-x-generic",
                             "version": f"-> {item['latest_version']}",
                             "description": f"Flatpak 可更新到 {item['latest_version']}",
                             "install_dir": "",
+                            "can_auto_update": True,
                             "update_target": "flatpak",
                         }
                     )
                 for m in report["managed_updates"]:
                     if m.get("has_update"):
+                        can_auto = bool(m.get("can_auto_update"))
                         unified_updates.append(
                             {
                                 "id": m["id"],
                                 "name": m["name"],
                                 "group": "重点软件可更新",
-                                "source": "github",
+                                "source": m.get("source", "github"),
+                                "icon": m.get("icon", "application-x-executable"),
+                                "desktop_id": m.get("desktop_id", ""),
+                                "launch_cmd": m.get("launch_cmd", ""),
                                 "github_repo": m["github_repo"],
-                                "version": f"{m['current_version']} -> {m['latest_version']}",
+                                "version": f"{m['current_version']} → {m['latest_version']}",
                                 "description": f"GitHub ({m['github_repo']}) 有新版本 {m['latest_version']}",
-                                "install_dir": "",
+                                "install_dir": m.get("install_dir", ""),
                                 "update_cmd": m.get("update_cmd", ""),
-                                "update_target": m["id"] if m.get("update_cmd") else "",
+                                "update_url": m.get("update_url", ""),
+                                "can_auto_update": can_auto,
+                                "update_target": m["id"] if can_auto else "",
                             }
                         )
 
                 if self._closing:
                     return
+                summary_text = "\n".join(lines)
+                self._summary_updates_log = summary_text
                 self._availableUpdatesReady.emit(unified_updates)
-                self._updatesLogReady.emit("\n".join(lines))
+                if not self._updating_target and not self._requested_notes_id:
+                    self._updatesLogReady.emit(summary_text)
                 total_updates = (
                     s["apt_count"]
                     + s["snap_count"]
@@ -661,18 +953,78 @@ class ManagerBridge(QObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @pyqtSlot(object)
+    def _on_update_progress(self, event: dict[str, Any]) -> None:
+        if not self._updating_target:
+            return
+        self._update_progress = {
+            "active": True,
+            "target": self._updating_target,
+            "stage": str(event.get("stage") or "更新中"),
+            "percent": float(event.get("percent", -1.0)),
+            "detail": str(event.get("detail") or ""),
+        }
+        self.updateProgressChanged.emit()
+        log_line = event.get("log_line")
+        if log_line is not None:
+            self._live_log_lines.append(str(log_line))
+            if len(self._live_log_lines) > 200:
+                self._live_log_lines = self._live_log_lines[-200:]
+            self._updates_log = "\n".join(self._live_log_lines)
+            self.updatesLogChanged.emit()
+
+    @pyqtSlot(str, str, bool)
+    def _on_update_run_finished(self, level: str, message: str, refresh: bool) -> None:
+        self._updating_target = ""
+        self._update_progress = {
+            "active": False,
+            "target": "",
+            "stage": "",
+            "percent": 0.0,
+            "detail": "",
+        }
+        self.updateProgressChanged.emit()
+        self.updateStatusChanged.emit()
+        self.toastMessage.emit(level, message)
+        if refresh and not self._closing:
+            self._requested_notes_id = ""
+            self.refreshApps(self._apps_view)
+            self._start_update_check("all", notify_if_clean=False)
+
     @pyqtSlot(str)
     def triggerUpdate(self, target: str) -> None:
-        self._updatesLogReady.emit(f"正在执行更新 ({target})，请稍候...")
+        if not target or self._updating_target:
+            return
+        self._updating_target = target
+        self._live_log_lines = [f"正在启动更新: {target} ..."]
+        self._updates_log = "\n".join(self._live_log_lines)
+        self._update_progress = {
+            "active": True,
+            "target": target,
+            "stage": "准备更新",
+            "percent": 2.0,
+            "detail": "正在启动更新任务...",
+        }
+        self.updatesLogChanged.emit()
+        self.updateProgressChanged.emit()
+        self.updateStatusChanged.emit()
 
         def worker() -> None:
             try:
-                res = run_update(target, privilege_mode="gui", dry_run=False)
+                res = run_update(
+                    target,
+                    privilege_mode="gui",
+                    dry_run=False,
+                    progress_cb=lambda ev: (None if self._closing else self._updateProgressReady.emit(ev)),
+                )
                 out = res.get("output", "") or "更新完成。"
-                self._updatesLogReady.emit(f"[{target} 更新输出]\n{out}")
-                self._actionFinished.emit("info", f"更新完成: {target}", False)
+                asset_note = f"（已安装 {res['asset']}）" if res.get("asset") else ""
+                if not self._closing:
+                    self._updatesLogReady.emit(f"[{target} 更新完成]{asset_note}\n{out}")
+                    self._updateRunFinished.emit("info", f"更新完成: {target}{asset_note}", True)
             except Exception as exc:
-                self._updatesLogReady.emit(f"更新失败 ({target}): {exc}")
-                self._actionFinished.emit("error", f"更新失败: {exc}", False)
+                if not self._closing:
+                    self._updatesLogReady.emit(f"更新失败 ({target}): {exc}")
+                    self._updateRunFinished.emit("error", f"更新失败: {exc}", False)
 
         threading.Thread(target=worker, daemon=True).start()

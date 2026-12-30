@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import configparser
 import json
@@ -8,7 +9,9 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -17,15 +20,32 @@ from typing import Any
 from linux_mgr.core.backup import create_backup
 from linux_mgr.core.config import ensure_initialized, load_config
 from linux_mgr.core.paths import config_root, registry_file
-from linux_mgr.core.privilege import run_privileged
+from linux_mgr.core.privilege import build_privileged_command, run_privileged
 from linux_mgr.core.toml_io import dump_toml, load_toml
 
 FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
 VERSION_NUM_RE = re.compile(r"\d+(?:\.\d+)+")
+URL_RE = re.compile(r"https?://[^\s）)]+")
+APT_PKG_RE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]{1,100}")
 DPKG_PKG_RE = re.compile(r"dpkg-query\s+.*?\s([a-z0-9][a-z0-9+.-]+)\s*(?:2>|;|\||$)")
+_EXCLUDED_ARCH_TOKENS = (
+    "arm64",
+    "aarch64",
+    "armhf",
+    "armv7",
+    "i386",
+    "i686",
+    "riscv",
+    "ppc64",
+    "s390x",
+    "dbgsym",
+    "-dbg",
+)
 _ETAG_LOCK = threading.Lock()
 _ETAG_CACHE_PATH = Path.home() / ".cache" / "linux-manager" / "github_etags.json"
+_RELEASE_NOTES_LOCK = threading.Lock()
+_RELEASE_NOTES_CACHE: dict[str, dict[str, Any]] = {}
 SKIP_WALK_DIRS = {
     ".cache",
     ".config",
@@ -103,6 +123,83 @@ def _map_desktop_group(categories_raw: str) -> str:
     return "其他应用"
 
 
+def _extract_url(text: str) -> str:
+    match = URL_RE.search(text or "")
+    return match.group(0) if match else ""
+
+
+def _build_desktop_icon_index() -> dict[str, str]:
+    index: dict[str, str] = {}
+    search_dirs = [
+        Path.home() / ".local" / "share" / "applications",
+        Path("/usr/share/applications"),
+        Path("/var/lib/snapd/desktop/applications"),
+    ]
+    for directory in search_dirs:
+        if not directory.exists():
+            continue
+        for desktop_file in sorted(directory.glob("*.desktop")):
+            parser = configparser.RawConfigParser(interpolation=None)
+            try:
+                parser.read(desktop_file, encoding="utf-8")
+            except Exception:
+                continue
+            if not parser.has_section("Desktop Entry"):
+                continue
+            icon = parser["Desktop Entry"].get("Icon", "").strip()
+            if not icon:
+                continue
+            index.setdefault(desktop_file.name, icon)
+            index.setdefault(desktop_file.stem.lower(), icon)
+    return index
+
+
+def resolve_app_icon(item: dict[str, Any], desktop_icons: dict[str, str] | None = None) -> str:
+    direct = str(item.get("icon") or "").strip()
+    if direct:
+        return direct
+
+    icons = desktop_icons or {}
+    desktop_id = str(item.get("desktop_id") or "").strip()
+    if desktop_id and desktop_id in icons:
+        return icons[desktop_id]
+
+    candidates: list[str] = []
+    app_id = str(item.get("id") or "").strip().lower()
+    if app_id:
+        candidates.append(app_id)
+        if app_id.endswith("-app") and len(app_id) > 4:
+            candidates.append(app_id[:-4])
+    launch_cmd = str(item.get("launch_cmd") or "").strip()
+    if launch_cmd:
+        try:
+            first_tok = shlex.split(launch_cmd)[0]
+        except Exception:
+            first_tok = launch_cmd.split()[0]
+        cmd_name = Path(first_tok).name.lower()
+        if cmd_name and cmd_name not in candidates:
+            candidates.append(cmd_name)
+
+    for key in candidates:
+        if key in icons:
+            return icons[key]
+        for dkey, val in icons.items():
+            stem_parts = dkey.lower().removesuffix(".desktop").split(".")
+            if key in stem_parts:
+                return val
+
+    source = str(item.get("source") or "").lower()
+    if app_id in {"tailscale", "cloudflared"}:
+        return "network-vpn"
+    if app_id in {"powershell", "uv"} or source == "bin":
+        return "utilities-terminal"
+    if source == "apt":
+        return "system-software-update"
+    if source in {"snap", "flatpak"}:
+        return "package-x-generic"
+    return "application-x-executable"
+
+
 def _parse_desktop_file(path: Path, is_user: bool) -> dict[str, Any] | None:
     parser = configparser.RawConfigParser(interpolation=None)
     try:
@@ -117,6 +214,7 @@ def _parse_desktop_file(path: Path, is_user: bool) -> dict[str, Any] | None:
     if entry.get("NoDisplay", "").lower() == "true" or entry.get("Hidden", "").lower() == "true":
         return None
     name = entry.get("Name[zh_CN]") or entry.get("Name") or path.stem
+    icon = entry.get("Icon", "").strip()
     exec_line = entry.get("Exec", "").strip()
     if not exec_line:
         return None
@@ -133,6 +231,7 @@ def _parse_desktop_file(path: Path, is_user: bool) -> dict[str, Any] | None:
         "name": name,
         "group": "用户安装 (.desktop)" if is_user else _map_desktop_group(entry.get("Categories", "")),
         "source": "desktop",
+        "icon": icon or "application-x-executable",
         "install_dir": install_dir,
         "desktop_path": str(path),
         "desktop_id": path.name,
@@ -165,25 +264,26 @@ def scan_desktop_apps() -> list[dict[str, Any]]:
 
 
 def scan_local_opt_and_bin() -> list[dict[str, Any]]:
+    desktop_icons = _build_desktop_icon_index()
     items: list[dict[str, Any]] = []
     opt_dir = Path.home() / ".local" / "opt"
     if opt_dir.exists():
         for child in sorted(opt_dir.iterdir()):
             if child.name.startswith("."):
                 continue
-            items.append(
-                {
-                    "id": f"opt:{child.name}",
-                    "name": child.name,
-                    "group": "~/.local/opt 手动目录",
-                    "source": "opt",
-                    "install_dir": str(child),
-                    "launch_cmd": "",
-                    "description": "手动解压或安装的独立软件目录",
-                    "version": "",
-                    "exists": child.exists(),
-                }
-            )
+            item = {
+                "id": f"opt:{child.name}",
+                "name": child.name,
+                "group": "~/.local/opt 手动目录",
+                "source": "opt",
+                "install_dir": str(child),
+                "launch_cmd": "",
+                "description": "手动解压或安装的独立软件目录",
+                "version": "",
+                "exists": child.exists(),
+            }
+            item["icon"] = resolve_app_icon({**item, "id": child.name}, desktop_icons)
+            items.append(item)
 
     bin_dir = Path.home() / ".local" / "bin"
     if bin_dir.exists():
@@ -191,20 +291,85 @@ def scan_local_opt_and_bin() -> list[dict[str, Any]]:
             if child.name.startswith(".") or child.name.endswith(".bak-20261228"):
                 continue
             target = str(child.resolve()) if child.is_symlink() else str(child)
-            items.append(
+            item = {
+                "id": f"bin:{child.name}",
+                "name": child.name,
+                "group": "~/.local/bin 可执行文件",
+                "source": "bin",
+                "install_dir": str(Path(target).parent),
+                "launch_cmd": str(child),
+                "description": f"指向 {target}" if child.is_symlink() else "本地用户命令/二进制",
+                "version": "",
+                "exists": child.exists(),
+            }
+            item["icon"] = resolve_app_icon({**item, "id": child.name}, desktop_icons)
+            items.append(item)
+    return items
+
+
+_APT_FAMILIES: list[tuple[str, str, tuple[str, ...]]] = [
+    ("nvidia", "NVIDIA 显卡驱动", ("nvidia-", "libnvidia-", "linux-modules-nvidia-", "xserver-xorg-video-nvidia-")),
+    ("linux-kernel", "Linux 内核组件", ("linux-image-", "linux-headers-", "linux-modules-", "linux-tools-")),
+    ("kde-plasma", "KDE Plasma 桌面组件", ("plasma-", "libkf6", "kde-", "kwin-")),
+]
+
+
+def fold_apt_updates(apt_upgradable: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    ungrouped: list[dict[str, Any]] = []
+
+    for item in apt_upgradable or []:
+        name = str(item.get("name") or "").lower()
+        matched_key = None
+        for key, _label, prefixes in _APT_FAMILIES:
+            if name.startswith(prefixes):
+                matched_key = key
+                break
+        if matched_key is not None:
+            grouped.setdefault(matched_key, []).append(item)
+        else:
+            ungrouped.append(item)
+
+    result: list[dict[str, Any]] = []
+    family_labels = {key: label for key, label, _ in _APT_FAMILIES}
+    for key, pkgs in grouped.items():
+        if len(pkgs) >= 3:
+            names = [str(p.get("name") or "") for p in pkgs]
+            sample_ver = str(pkgs[0].get("latest_version") or pkgs[0].get("description") or "")
+            label = family_labels[key]
+            result.append(
                 {
-                    "id": f"bin:{child.name}",
-                    "name": child.name,
-                    "group": "~/.local/bin 可执行文件",
-                    "source": "bin",
-                    "install_dir": str(Path(target).parent),
-                    "launch_cmd": str(child),
-                    "description": f"指向 {target}" if child.is_symlink() else "本地用户命令/二进制",
-                    "version": "",
-                    "exists": child.exists(),
+                    "id": f"apt-group:{key}",
+                    "name": f"{label}（共 {len(pkgs)} 项）",
+                    "group": "APT 可更新",
+                    "source": "apt",
+                    "icon": "system-software-update",
+                    "version": sample_ver,
+                    "description": f"包含 {', '.join(names[:3])} 等 {len(pkgs)} 个配套包，建议一键整套升级",
+                    "install_dir": "/usr/bin",
+                    "can_auto_update": True,
+                    "update_target": "apt",
                 }
             )
-    return items
+        else:
+            ungrouped.extend(pkgs)
+
+    for item in ungrouped:
+        result.append(
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "group": "APT 可更新",
+                "source": "apt",
+                "icon": "system-software-update",
+                "version": item.get("description", ""),
+                "description": f"APT 包可更新：{item.get('description', '')}",
+                "install_dir": "/usr/bin",
+                "can_auto_update": True,
+                "update_target": item["id"],
+            }
+        )
+    return result
 
 
 def list_apt_upgradable() -> list[dict[str, Any]]:
@@ -232,12 +397,14 @@ def list_apt_upgradable() -> list[dict[str, Any]]:
                 "name": pkg,
                 "group": "APT 可更新包",
                 "source": "apt",
+                "icon": "system-software-update",
                 "install_dir": "/usr/bin",
                 "launch_cmd": "",
                 "description": f"{old_ver} -> {new_ver}" if old_ver else new_ver,
                 "version": old_ver,
                 "latest_version": new_ver,
                 "has_update": True,
+                "can_auto_update": True,
                 "exists": True,
             }
         )
@@ -247,6 +414,7 @@ def list_apt_upgradable() -> list[dict[str, Any]]:
 def list_snap_apps() -> list[dict[str, Any]]:
     if not shutil.which("snap"):
         return []
+    desktop_icons = _build_desktop_icon_index()
     proc = subprocess.run(["snap", "list"], capture_output=True, text=True, timeout=4.0, check=False)
     items: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines()[1:]:
@@ -254,25 +422,26 @@ def list_snap_apps() -> list[dict[str, Any]]:
         if len(parts) < 2:
             continue
         name, ver = parts[0], parts[1]
-        items.append(
-            {
-                "id": f"snap:{name}",
-                "name": name,
-                "group": "Snap 应用",
-                "source": "snap",
-                "install_dir": f"/snap/{name}/current",
-                "launch_cmd": f"/snap/bin/{name}" if Path(f"/snap/bin/{name}").exists() else "",
-                "description": f"Snap 包 ({ver})",
-                "version": ver,
-                "exists": True,
-            }
-        )
+        item = {
+            "id": f"snap:{name}",
+            "name": name,
+            "group": "Snap 应用",
+            "source": "snap",
+            "install_dir": f"/snap/{name}/current",
+            "launch_cmd": f"/snap/bin/{name}" if Path(f"/snap/bin/{name}").exists() else "",
+            "description": f"Snap 包 ({ver})",
+            "version": ver,
+            "exists": True,
+        }
+        item["icon"] = resolve_app_icon({**item, "id": name}, desktop_icons)
+        items.append(item)
     return items
 
 
 def list_flatpak_apps() -> list[dict[str, Any]]:
     if not shutil.which("flatpak"):
         return []
+    desktop_icons = _build_desktop_icon_index()
     proc = subprocess.run(
         ["flatpak", "list", "--app", "--columns=application,name,version"],
         capture_output=True,
@@ -288,25 +457,26 @@ def list_flatpak_apps() -> list[dict[str, Any]]:
         app_id = parts[0].strip()
         name = parts[1].strip()
         ver = parts[2].strip() if len(parts) > 2 else ""
-        items.append(
-            {
-                "id": f"flatpak:{app_id}",
-                "name": name,
-                "group": "Flatpak 应用",
-                "source": "flatpak",
-                "install_dir": str(Path.home() / ".local" / "share" / "flatpak"),
-                "launch_cmd": f"flatpak run {app_id}",
-                "description": app_id,
-                "version": ver,
-                "exists": True,
-            }
-        )
+        item = {
+            "id": f"flatpak:{app_id}",
+            "name": name,
+            "group": "Flatpak 应用",
+            "source": "flatpak",
+            "install_dir": str(Path.home() / ".local" / "share" / "flatpak"),
+            "launch_cmd": f"flatpak run {app_id}",
+            "description": app_id,
+            "version": ver,
+            "exists": True,
+        }
+        item["icon"] = resolve_app_icon({**item, "id": app_id}, desktop_icons)
+        items.append(item)
     return items
 
 
 def list_apps(view: str = "managed", group: str | None = None, include_version: bool = True) -> list[dict[str, Any]]:
     if view == "managed":
         registry = _load_registry()
+        desktop_icons = _build_desktop_icon_index()
         results: list[dict[str, Any]] = []
         for raw in registry["items"]:
             grp = str(raw.get("group", "其他"))
@@ -314,25 +484,32 @@ def list_apps(view: str = "managed", group: str | None = None, include_version: 
                 continue
             install_dir = str(Path(str(raw.get("install_dir", ""))).expanduser()) if raw.get("install_dir") else ""
             launch_cmd = str(raw.get("launch_cmd", ""))
+            source = str(raw.get("source", "opt"))
+            github_repo = str(raw.get("github_repo", ""))
+            update_cmd = str(raw.get("update_cmd", ""))
+            update_note = str(raw.get("update_note", ""))
             version = _run_short_cmd(raw.get("version_cmd")) if include_version else ""
             exists = Path(install_dir).exists() if install_dir else True
-            results.append(
-                {
-                    "id": str(raw["id"]),
-                    "name": str(raw.get("name", raw["id"])),
-                    "group": grp,
-                    "source": str(raw.get("source", "opt")),
-                    "install_dir": install_dir,
-                    "launch_cmd": launch_cmd,
-                    "desktop_id": str(raw.get("desktop_id", "")),
-                    "github_repo": str(raw.get("github_repo", "")),
-                    "update_cmd": str(raw.get("update_cmd", "")),
-                    "update_note": str(raw.get("update_note", "")),
-                    "description": str(raw.get("description", "")),
-                    "version": version,
-                    "exists": exists,
-                }
-            )
+            item: dict[str, Any] = {
+                "id": str(raw["id"]),
+                "name": str(raw.get("name", raw["id"])),
+                "group": grp,
+                "source": source,
+                "install_dir": install_dir,
+                "launch_cmd": launch_cmd,
+                "desktop_id": str(raw.get("desktop_id", "")),
+                "github_repo": github_repo,
+                "update_cmd": update_cmd,
+                "update_privileged": bool(raw.get("update_privileged", False)),
+                "update_note": update_note,
+                "update_url": _extract_url(update_note),
+                "can_auto_update": bool(update_cmd or (source == "deb" and _valid_github_repo(github_repo))),
+                "description": str(raw.get("description", "")),
+                "version": version,
+                "exists": exists,
+            }
+            item["icon"] = resolve_app_icon({**item, "icon": raw.get("icon", "")}, desktop_icons)
+            results.append(item)
         results.sort(key=lambda x: (x["group"], x["name"].lower()))
         return results
 
@@ -382,7 +559,10 @@ def launch_app(target: str, desktop_id: str = "", launch_cmd: str = "", dry_run:
     if dry_run:
         return {"ok": True, "dry_run": True, "target": target, "command": cmd}
 
-    subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from linux_mgr.modules.power.gpu import menu_env
+    app_key = resolved_desktop.removesuffix(".desktop") if resolved_desktop else Path(cmd[0]).name
+    subprocess.Popen(cmd, start_new_session=True, env=menu_env(app_key),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return {"ok": True, "dry_run": False, "target": target, "command": cmd}
 
 
@@ -422,10 +602,34 @@ def _save_etag_cache(cache: dict[str, dict[str, str]]) -> None:
         pass
 
 
-def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
-    if not _valid_github_repo(repo):
+def pick_amd64_deb_asset(assets: list[dict[str, Any]]) -> dict[str, Any] | None:
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for asset in assets or []:
+        name = str(asset.get("name") or "").strip()
+        url = str(asset.get("browser_download_url") or "").strip()
+        low = name.lower()
+        if not low.endswith(".deb") or not url.startswith("https://github.com/"):
+            continue
+        if any(tok in low for tok in _EXCLUDED_ARCH_TOKENS):
+            continue
+        score = 0
+        if any(tok in low for tok in ("amd64", "x86_64", "x64")):
+            score += 10
+        if "ubuntu" in low:
+            score += 5
+            if "24.04" in low or "26.04" in low:
+                score += 2
+        if "debian" in low:
+            score += 2
+        size = int(asset.get("size") or 0)
+        scored.append((score, -len(name), {"name": name, "url": url, "size": size}))
+    if not scored:
         return None
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return scored[0][2]
+
+
+def _github_headers() -> dict[str, str]:
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "linux-manager/0.1"}
     token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     if not token:
@@ -437,6 +641,101 @@ def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
                 token = ""
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _fetch_github_latest_release(repo: str, timeout: float = 15.0) -> dict[str, Any] | None:
+    if not _valid_github_repo(repo):
+        return None
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers=_github_headers())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def format_release_notes(
+    app_name: str,
+    repo: str,
+    release: dict[str, Any],
+    deb_asset: dict[str, Any] | None = None,
+) -> str:
+    tag = str(release.get("tag_name") or "未知").strip()
+    published_raw = str(release.get("published_at") or "").strip()
+    published_date = published_raw[:10] if len(published_raw) >= 10 else (published_raw or "未知")
+    body = str(release.get("body") or "").strip() or "（该版本未填写更新说明）"
+
+    header = [
+        f"【{app_name} 最新更新内容】",
+        f"版本: {tag} · 发布日期: {published_date}",
+        f"仓库: {repo}",
+    ]
+    if deb_asset:
+        size_mb = float(deb_asset.get("size") or 0) / (1024 * 1024)
+        size_txt = f" ({size_mb:.1f} MiB)" if size_mb > 0 else ""
+        header.append(f"自动安装包: {deb_asset['name']}{size_txt}")
+    header.append("─" * 40)
+    return "\n".join(header) + "\n" + body
+
+
+def fetch_release_notes(target: str, use_cache: bool = True) -> dict[str, Any]:
+    app_entry = None
+    for item in _load_registry()["items"]:
+        if item.get("id") == target:
+            app_entry = item
+            break
+    if not app_entry:
+        raise KeyError(f"Managed app not found: {target}")
+
+    repo = str(app_entry.get("github_repo") or "").strip()
+    if not _valid_github_repo(repo):
+        raise ValueError(f"Invalid or missing github_repo for '{target}'")
+
+    if use_cache:
+        with _RELEASE_NOTES_LOCK:
+            cached = _RELEASE_NOTES_CACHE.get(repo)
+            if cached is not None:
+                return dict(cached)
+
+    release = _fetch_github_latest_release(repo)
+    if not release:
+        raise RuntimeError(f"无法从 GitHub ({repo}) 拉取最新发布说明")
+
+    deb_asset = None
+    if str(app_entry.get("source") or "") == "deb":
+        deb_asset = pick_amd64_deb_asset(release.get("assets") or [])
+
+    name = str(app_entry.get("name") or target)
+    tag = str(release.get("tag_name") or "").strip()
+    published_raw = str(release.get("published_at") or "").strip()
+    date_str = published_raw[:10] if len(published_raw) >= 10 else published_raw
+    html_url = str(release.get("html_url") or f"https://github.com/{repo}/releases/latest")
+    body = str(release.get("body") or "").strip()
+    formatted = format_release_notes(name, repo, release, deb_asset=deb_asset)
+
+    result: dict[str, Any] = {
+        "id": target,
+        "name": name,
+        "repo": repo,
+        "tag": tag,
+        "published_at": date_str,
+        "html_url": html_url,
+        "body": body,
+        "formatted": formatted,
+    }
+    with _RELEASE_NOTES_LOCK:
+        _RELEASE_NOTES_CACHE[repo] = dict(result)
+    return result
+
+
+def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
+    if not _valid_github_repo(repo):
+        return None
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    headers = _github_headers()
 
     cached_tag: str | None = None
     with _ETAG_LOCK:
@@ -641,6 +940,7 @@ def discover_unmanaged_apps(
     pool.extend(_scan_opt_candidates(opt_dir=opt_dir))
     pool.extend(_scan_appimage_candidates(home_dir=home_dir))
 
+    desktop_icons = _build_desktop_icon_index()
     for cand in pool:
         cid = str(cand["id"]).lower()
         if cid in managed_ids or cid in managed_pkgs or cid in seen_ids:
@@ -654,6 +954,7 @@ def discover_unmanaged_apps(
                 continue
         if cand["source"] == "appimage" and cand.get("launch_cmd") in managed_cmds:
             continue
+        cand["icon"] = resolve_app_icon(cand, desktop_icons)
         seen_ids.add(cid)
         discovered.append(cand)
 
@@ -739,11 +1040,18 @@ def check_updates(
             return {
                 "id": item["id"],
                 "name": item["name"],
+                "source": item.get("source", "github"),
+                "icon": item.get("icon", "application-x-executable"),
+                "desktop_id": item.get("desktop_id", ""),
+                "install_dir": item.get("install_dir", ""),
+                "launch_cmd": item.get("launch_cmd", ""),
                 "github_repo": repo,
                 "current_version": cur or "未知",
                 "latest_version": latest or "查询失败",
                 "has_update": has_update,
                 "update_cmd": item.get("update_cmd", ""),
+                "update_url": item.get("update_url", ""),
+                "can_auto_update": bool(item.get("can_auto_update")),
             }
 
         if github_items:
@@ -762,46 +1070,289 @@ def check_updates(
     return report
 
 
-def run_update(target: str, privilege_mode: str = "cli", dry_run: bool = False) -> dict[str, Any]:
+def _emit_progress(
+    cb: Callable[[dict[str, Any]], None] | None,
+    stage: str,
+    percent: float,
+    detail: str = "",
+    log_line: str | None = None,
+) -> None:
+    if cb is None:
+        return
+    event: dict[str, Any] = {
+        "stage": stage,
+        "percent": float(percent),
+        "detail": detail,
+    }
+    if log_line is not None:
+        event["log_line"] = log_line
+    cb(event)
+
+
+def _run_streaming(
+    cmd: Sequence[str],
+    timeout: float,
+    on_line: Callable[[str], None] | None = None,
+) -> tuple[int, str]:
+    deadline = time.monotonic() + timeout
+    lines: list[str] = []
+    proc = subprocess.Popen(
+        list(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\n")
+            lines.append(line)
+            if on_line is not None:
+                on_line(line)
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise TimeoutError(f"Command timed out after {timeout:.0f}s")
+        remaining = max(0.5, deadline - time.monotonic())
+        returncode = proc.wait(timeout=remaining)
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+        raise
+    joined = "\n".join(lines)
+    return returncode, joined[-4000:]
+
+
+def _apt_progress_updater(
+    cb: Callable[[dict[str, Any]], None] | None,
+    base_pct: float = 12.0,
+    max_pct: float = 96.0,
+) -> Callable[[str], None]:
+    state = {"pct": base_pct, "stage": "准备更新"}
+
+    def _on_line(line: str) -> None:
+        clean = line.strip()
+        if not clean:
+            return
+        low = clean.lower()
+        pct = state["pct"]
+        stage = state["stage"]
+        if any(tok in low for tok in ("hit:", "命中", "get:", "获取:")):
+            stage = "下载索引 / 更新包"
+            pct = min(max(pct + 2.0, base_pct), max_pct * 0.57)
+        elif any(tok in low for tok in ("unpacking ", "正在解包")):
+            stage = "解包安装中"
+            pct = min(max(pct + 2.5, max_pct * 0.58), max_pct * 0.81)
+        elif any(tok in low for tok in ("setting up ", "正在设置")):
+            stage = "配置软件中"
+            pct = min(max(pct + 2.5, max_pct * 0.82), max_pct * 0.96)
+        elif any(tok in low for tok in ("processing triggers", "正在处理")):
+            stage = "收尾处理中"
+            pct = max(pct, max_pct * 0.98)
+        state["pct"] = pct
+        state["stage"] = stage
+        _emit_progress(cb, stage, pct, clean[:80], log_line=clean)
+
+    return _on_line
+
+
+def run_update(
+    target: str,
+    privilege_mode: str = "cli",
+    dry_run: bool = False,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     if target == "apt":
-        cmd = ["/bin/sh", "-c", "apt-get update && apt-get upgrade -y"]
+        cmd = [
+            "/bin/sh",
+            "-c",
+            "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade --with-new-pkgs -y",
+        ]
         if dry_run:
             return {"ok": True, "dry_run": True, "target": "apt", "command": cmd}
-        proc = run_privileged(cmd, mode=privilege_mode, timeout=180.0)
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"apt upgrade failed ({proc.returncode})")
-        return {"ok": True, "dry_run": False, "target": "apt", "output": proc.stdout[-4000:]}
+        _emit_progress(progress_cb, "准备授权升级", 5, "等待管理员授权...")
+        elevated = build_privileged_command(cmd, mode=privilege_mode)
+        rc, output = _run_streaming(elevated, timeout=300.0, on_line=_apt_progress_updater(progress_cb))
+        if rc != 0:
+            raise RuntimeError(output or f"apt upgrade failed ({rc})")
+        _emit_progress(progress_cb, "更新完成", 100, "APT 升级已完成")
+        return {"ok": True, "dry_run": False, "target": "apt", "output": output}
 
     if target == "snap":
         cmd = ["snap", "refresh"]
         if dry_run:
             return {"ok": True, "dry_run": True, "target": "snap", "command": cmd}
-        proc = run_privileged(cmd, mode=privilege_mode, timeout=180.0)
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"snap refresh failed ({proc.returncode})")
-        return {"ok": True, "dry_run": False, "target": "snap", "output": proc.stdout[-4000:]}
+        _emit_progress(progress_cb, "执行更新", -1, "正在刷新 Snap 应用（等待授权）...")
+        elevated = build_privileged_command(cmd, mode=privilege_mode)
+        rc, output = _run_streaming(
+            elevated,
+            timeout=180.0,
+            on_line=lambda line: _emit_progress(progress_cb, "刷新 Snap", -1, line.strip()[:80], log_line=line.rstrip()),
+        )
+        if rc != 0:
+            raise RuntimeError(output or f"snap refresh failed ({rc})")
+        _emit_progress(progress_cb, "更新完成", 100, "Snap 更新完成")
+        return {"ok": True, "dry_run": False, "target": "snap", "output": output}
 
     if target == "flatpak":
         cmd = ["flatpak", "update", "-y"]
         if dry_run:
             return {"ok": True, "dry_run": True, "target": "flatpak", "command": cmd}
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"flatpak update failed ({proc.returncode})")
-        return {"ok": True, "dry_run": False, "target": "flatpak", "output": proc.stdout[-4000:]}
+        _emit_progress(progress_cb, "执行更新", -1, "正在更新 Flatpak 应用...")
+        rc, output = _run_streaming(
+            cmd,
+            timeout=180.0,
+            on_line=lambda line: _emit_progress(progress_cb, "更新 Flatpak", -1, line.strip()[:80], log_line=line.rstrip()),
+        )
+        if rc != 0:
+            raise RuntimeError(output or f"flatpak update failed ({rc})")
+        _emit_progress(progress_cb, "更新完成", 100, "Flatpak 更新完成")
+        return {"ok": True, "dry_run": False, "target": "flatpak", "output": output}
 
-    # Managed app custom update_cmd
+    if target.startswith("apt:"):
+        pkg = target[4:].strip()
+        if not APT_PKG_RE.fullmatch(pkg):
+            raise ValueError(f"Invalid APT package name: {pkg}")
+        cmd = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--only-upgrade", pkg]
+        if dry_run:
+            return {"ok": True, "dry_run": True, "target": target, "command": cmd}
+        _emit_progress(progress_cb, "准备授权升级", 5, f"等待管理员授权升级 {pkg}...")
+        elevated = build_privileged_command(cmd, mode=privilege_mode)
+        rc, output = _run_streaming(elevated, timeout=300.0, on_line=_apt_progress_updater(progress_cb))
+        if rc != 0:
+            raise RuntimeError(output or f"apt upgrade {pkg} failed ({rc})")
+        _emit_progress(progress_cb, "更新完成", 100, f"{pkg} 升级已完成")
+        return {"ok": True, "dry_run": False, "target": target, "output": output}
+
+    # Managed app custom update_cmd or GitHub .deb installer
     for item in list_apps(view="managed", include_version=False):
         if item["id"] == target:
             update_cmd = item.get("update_cmd", "")
-            if not update_cmd:
-                raise RuntimeError(f"应用 '{target}' 未配置自动更新命令（可前往 {item.get('github_repo') or item.get('install_dir')} 手动更新）")
-            if dry_run:
-                return {"ok": True, "dry_run": True, "target": target, "command": update_cmd}
-            proc = subprocess.run(["/bin/sh", "-c", update_cmd], capture_output=True, text=True, timeout=120.0, check=False)
-            if proc.returncode != 0:
-                raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"update_cmd exited {proc.returncode}")
-            return {"ok": True, "dry_run": False, "target": target, "output": proc.stdout[-4000:]}
+            if update_cmd:
+                is_priv = bool(item.get("update_privileged", False))
+                exec_cmd: list[str] = ["/bin/sh", "-c", update_cmd]
+                if is_priv:
+                    exec_cmd = build_privileged_command(exec_cmd, mode=privilege_mode)
+                if dry_run:
+                    return {
+                        "ok": True,
+                        "dry_run": True,
+                        "target": target,
+                        "command": exec_cmd,
+                        "privileged": is_priv,
+                    }
+                _emit_progress(
+                    progress_cb,
+                    "执行更新",
+                    -1,
+                    f"正在更新 {target}（{'等待管理员授权' if is_priv else '运行内置更新'}）...",
+                )
+                rc, output = _run_streaming(
+                    exec_cmd,
+                    timeout=180.0,
+                    on_line=lambda line: _emit_progress(
+                        progress_cb, "执行更新", -1, line.strip()[:80], log_line=line.rstrip()
+                    ),
+                )
+                if rc != 0:
+                    raise RuntimeError(output or f"update_cmd exited {rc}")
+                _emit_progress(progress_cb, "更新完成", 100, f"{target} 更新完成")
+                return {"ok": True, "dry_run": False, "target": target, "output": output}
+
+            repo = item.get("github_repo", "")
+            if item.get("source") == "deb" and _valid_github_repo(repo):
+                _emit_progress(progress_cb, "查询最新版本", 5, f"正在从 {repo} 获取发布信息...")
+                release = _fetch_github_latest_release(repo)
+                asset = pick_amd64_deb_asset((release or {}).get("assets") or [])
+                if not asset:
+                    raise RuntimeError(
+                        f"未在 {repo} 最新发布中找到适配 amd64 的 .deb 安装包，请点击「官方 Release」手动下载"
+                    )
+                if dry_run:
+                    return {
+                        "ok": True,
+                        "dry_run": True,
+                        "target": target,
+                        "method": "github-deb",
+                        "asset": asset,
+                    }
+                safe_name = Path(asset["name"]).name
+                if not safe_name.lower().endswith(".deb"):
+                    safe_name = f"{target}.deb"
+                with tempfile.TemporaryDirectory(prefix="linux-mgr-deb-") as tmp_dir:
+                    deb_path = Path(tmp_dir) / safe_name
+                    req = urllib.request.Request(asset["url"], headers={"User-Agent": "linux-manager/0.1"})
+                    _emit_progress(progress_cb, "下载安装包", 10, f"开始下载 {safe_name}...", log_line=f"正在下载 {safe_name}")
+                    start_t = time.monotonic()
+                    last_emit = 0.0
+                    downloaded = 0
+                    with urllib.request.urlopen(req, timeout=120.0) as resp:
+                        cl = resp.headers.get("Content-Length")
+                        total = int(cl) if (cl and cl.isdigit()) else int(asset.get("size") or 0)
+                        with deb_path.open("wb") as fh:
+                            while True:
+                                chunk = resp.read(65536)
+                                if not chunk:
+                                    break
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                now = time.monotonic()
+                                if now - last_emit >= 0.15:
+                                    elapsed = max(0.05, now - start_t)
+                                    speed_mb = (downloaded / (1024 * 1024)) / elapsed
+                                    dl_mb = downloaded / (1024 * 1024)
+                                    if total > 0:
+                                        ratio = min(1.0, downloaded / total)
+                                        total_mb = total / (1024 * 1024)
+                                        pct = 10.0 + 65.0 * ratio
+                                        _emit_progress(
+                                            progress_cb,
+                                            "下载安装包",
+                                            pct,
+                                            f"{dl_mb:.1f} / {total_mb:.1f} MiB · {speed_mb:.1f} MB/s",
+                                        )
+                                    else:
+                                        _emit_progress(
+                                            progress_cb,
+                                            "下载安装包",
+                                            -1,
+                                            f"已下载 {dl_mb:.1f} MiB · {speed_mb:.1f} MB/s",
+                                        )
+                                    last_emit = now
+                    if not deb_path.exists() or deb_path.stat().st_size == 0:
+                        raise RuntimeError(f"下载 {safe_name} 失败（文件为空）")
+                    dl_mb = downloaded / (1024 * 1024)
+                    _emit_progress(
+                        progress_cb,
+                        "安装更新包",
+                        78,
+                        f"正在安装 {safe_name}（等待授权）...",
+                        log_line=f"下载完成 ({dl_mb:.1f} MiB)，正在安装 {safe_name}...",
+                    )
+                    install_cmd = build_privileged_command(
+                        ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", str(deb_path)],
+                        mode=privilege_mode,
+                    )
+                    rc, output = _run_streaming(
+                        install_cmd,
+                        timeout=300.0,
+                        on_line=_apt_progress_updater(progress_cb, base_pct=80.0, max_pct=96.0),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(output or f"apt-get install {safe_name} failed ({rc})")
+                    _emit_progress(progress_cb, "更新完成", 100, f"已安装 {safe_name}")
+                    return {
+                        "ok": True,
+                        "dry_run": False,
+                        "target": target,
+                        "method": "github-deb",
+                        "asset": safe_name,
+                        "output": output,
+                    }
+
+            raise RuntimeError(
+                f"应用 '{target}' 未配置自动更新命令（可前往 {repo or item.get('update_url') or item.get('install_dir')} 手动更新）"
+            )
 
     raise KeyError(f"Unknown update target: {target}")
 

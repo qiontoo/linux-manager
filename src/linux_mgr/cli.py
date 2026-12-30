@@ -51,9 +51,21 @@ def _emit(payload: Any, as_json: bool) -> None:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _format_size(gb: float | None, mb: int | None) -> str:
+    if gb is not None and gb < 1.0 and mb is not None:
+        return f"{mb} MiB"
+    if gb is not None:
+        return f"{gb} GiB"
+    return "?"
+
+
 def _format_power_text(snap: dict[str, Any]) -> str:
     rm = snap["rmechrevo"]
     sensors = snap["sensors"]
+    cpu = snap.get("cpu") or {}
+    mem = snap.get("memory") or {}
+    igpu = snap.get("igpu") or {}
+    disks = snap.get("disks") or []
     supply = snap["supply"]
     dgpu = snap["dgpu"]
     disp = snap["display"]
@@ -65,14 +77,69 @@ def _format_power_text(snap: dict[str, Any]) -> str:
     boost_str = "开启" if boost_val is True else ("关闭" if boost_val is False else "未知")
     dgpu_tag = f"{dgpu['power_state']} ({'休眠省电' if dgpu['sleeping'] else '已唤醒'})"
 
-    lines = [
+    cpu_usage = f"{cpu['usage_percent']}%" if cpu.get("usage_percent") is not None else "?"
+    load_str = (
+        f"{cpu.get('load_1m')} / {cpu.get('load_5m')} / {cpu.get('load_15m')}"
+        if cpu.get("load_1m") is not None
+        else "?"
+    )
+    mem_str = (
+        f"{mem.get('used_gb')} / {mem.get('total_gb')} GiB ({mem.get('used_percent')}%)"
+        if mem.get("total_gb") is not None
+        else "?"
+    )
+    swap_str = (
+        f"{mem.get('swap_used_gb')} / {mem.get('swap_total_gb')} GiB"
+        if mem.get("swap_total_gb") is not None
+        else "?"
+    )
+    if igpu.get("available"):
+        igpu_usage = f"{igpu['usage_percent']}%" if igpu.get("usage_percent") is not None else "?"
+        igpu_vram = (
+            f"{igpu.get('vram_used_mb')} / {igpu.get('vram_total_mb')} MiB ({igpu.get('vram_percent')}%)"
+            if igpu.get("vram_total_mb") is not None
+            else "?"
+        )
+        igpu_str = f"{igpu_usage} | 显存 {igpu_vram}"
+    else:
+        igpu_str = "不可用"
+
+    temps = sensors.get("temperatures") or []
+    temp_str = " | ".join(f"{t['label']} {t['temp_c']}°C" for t in temps) if temps else (
+        f"CPU {sensors.get('cpu_temp_c', '?')}°C | 核显 {sensors.get('igpu_temp_c', '?')}°C"
+    )
+
+    lines = []
+    hw = snap.get("hardware") or {}
+    if hw:
+        hw_parts = [hw.get("product_name") or "Linux 主机"]
+        if hw.get("cpu_model"):
+            hw_parts.append(f"CPU: {hw['cpu_model']}")
+        if hw.get("dgpu_model"):
+            hw_parts.append(f"独显: {hw['dgpu_model']}")
+        if hw.get("nvme_model"):
+            hw_parts.append(f"硬盘: {hw['nvme_model']}")
+        lines.append("硬件配置: " + " | ".join(hw_parts))
+    lines.extend([
         f"机身模式: {mode_str} | KDE 电源档位: {snap.get('power_profile') or '未知'}",
         f"供电状态: {ac_str} | 电池: {bat_str}",
-        f"APU 功耗: {sensors.get('apu_ppt_w', '?')} W | CPU 温度: {sensors.get('cpu_temp_c', '?')} °C | 核显温度: {sensors.get('igpu_temp_c', '?')} °C",
-        f"风扇转速: 主 {sensors.get('fan_main_rpm', '?')} RPM / 副 {sensors.get('fan_secondary_rpm', '?')} RPM",
-        f"独显状态: {dgpu_tag} ({dgpu['pci_address']}) | CPU 睿频: {boost_str}",
+        f"CPU 占用: {cpu_usage} ({cpu.get('cores') or '?'} 核) | 负载: {load_str} | 睿频: {boost_str}",
+        f"内存占用: {mem_str} | Swap/ZRAM: {swap_str}",
+        f"核显占用: {igpu_str}",
+        f"独显状态: {dgpu_tag} ({dgpu['pci_address']})",
+        f"APU 功耗: {sensors.get('apu_ppt_w', '?')} W | 风扇转速: 主 {sensors.get('fan_main_rpm', '?')} RPM / 副 {sensors.get('fan_secondary_rpm', '?')} RPM",
+        f"硬件温度: {temp_str}",
         f"显示输出: {disp.get('output')} {disp.get('mode') or '未知'} | 亮度: {disp.get('brightness_percent', '?')}%",
-    ]
+    ])
+    if disks:
+        lines.append("磁盘占用:")
+        for d in disks:
+            used_s = _format_size(d.get("used_gb"), d.get("used_mb"))
+            total_s = _format_size(d.get("total_gb"), d.get("total_mb"))
+            free_s = _format_size(d.get("free_gb"), d.get("free_mb"))
+            lines.append(
+                f"  - {d['mountpoint']} ({d['fstype']}): {used_s} / {total_s} ({d.get('used_percent')}%) · 剩余 {free_s}"
+            )
     return "\n".join(lines)
 
 
@@ -195,13 +262,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
     sub = parser.add_subparsers(dest="command")
+    gpu_parser = sub.add_parser("gpu", help="显卡策略与按供电状态启动程序")
+    gpu_parser.add_argument("operation", choices=["status", "run", "enable", "disable", "route", "list"], nargs="?", default="status")
+    gpu_parser.add_argument("params", nargs=argparse.REMAINDER)
 
     # status
     p_status = sub.add_parser("status", help="查看本机整体概览")
     p_status.add_argument("--json", action="store_true", dest="json_flag")
 
     # gui
-    sub.add_parser("gui", help="启动 Kirigami 6 桌面管理界面")
+    gui = sub.add_parser("gui", help="启动 Kirigami 6 桌面管理界面")
+    gui.add_argument("--tray", action="store_true", help="仅启动后台托盘")
     network = sub.add_parser("network", help="只读本机网络状态")
     network_status_parser = network.add_subparsers(dest="network_cmd", required=True).add_parser("status")
     network_status_parser.add_argument("--json", action="store_true", dest="json_flag")
@@ -214,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_power_status.add_argument("--json", action="store_true", dest="json_flag")
 
     p_power_mode = power_sub.add_parser("set-mode", help="切换 RMechrevo 机身模式")
-    p_power_mode.add_argument("mode", choices=["turbo", "balanced", "office"])
+    p_power_mode.add_argument("mode", choices=["turbo", "balanced", "office", "custom"])
     p_power_mode.add_argument("--dry-run", action="store_true")
     p_power_mode.add_argument("--json", action="store_true", dest="json_flag")
 
@@ -393,6 +464,25 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(getattr(args, "json", False) or getattr(args, "json_flag", False))
 
     try:
+        if args.command == "gpu":
+            from linux_mgr.modules.power import gpu
+            if args.operation == "list":
+                print(json.dumps(gpu.global_gpu.choices(gpu.APPS), ensure_ascii=False, indent=2))
+                return 0
+            if args.operation == "route":
+                if len(args.params) != 2:
+                    parser.error("lm gpu route APP-ID auto|amd|nvidia|system")
+                gpu.route(*args.params)
+            if args.operation == "run":
+                if not args.params:
+                    parser.error("lm gpu run COMMAND [ARGS...]")
+                gpu.launch("run", args.params)
+            if args.operation in ("enable", "disable"):
+                if len(args.params) != 1 or args.params[0] not in gpu.KEYS:
+                    parser.error("选择 " + ", ".join(sorted(gpu.KEYS)))
+                gpu.configure(args.params[0], args.operation == "enable")
+            print(json.dumps(get_power_snapshot(False)["gpu_policy"], ensure_ascii=False, indent=2))
+            return 0
         if not args.command or args.command == "status":
             snap = get_power_snapshot(include_display=True)
             scripts = list_script_items(include_systemd_status=True)
@@ -427,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "gui":
             from linux_mgr.ui.app import launch_gui
 
-            return launch_gui()
+            return launch_gui(hidden=args.tray)
 
         if args.command == "power":
             if args.power_cmd == "status":
