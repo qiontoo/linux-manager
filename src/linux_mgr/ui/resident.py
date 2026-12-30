@@ -122,7 +122,7 @@ class Resident(QObject):
             self.items.append(item)
         self.fan = self.menu.addAction('暴风强冷', self.toggle_fan)
         self.menu.addSeparator()
-        for label, tab in [('显卡调度', 6), ('硬件控制与 MUX', 7), ('性能调优', 8), ('托盘与自动化', 9)]:
+        for label, tab in [('显卡模式', 'Gpu'), ('硬件开关', 'Hardware'), ('性能调优', 'Tuning'), ('托盘与自动化', 'Resident')]:
             self.menu.addAction(label, lambda checked=False, t=tab: show(t))
         self.menu.addSeparator()
         self.restore = self.menu.addAction('还原硬件并停止服务…', self.restore_hardware)
@@ -290,7 +290,7 @@ class Resident(QObject):
         if want != self.suggested:
             return
         if action == 'open':
-            self.show(7)
+            self.show('Gpu')
         elif action == 'later':
             self.schedule_mux(want, 900000, retries=2)
 
@@ -312,7 +312,7 @@ class Resident(QObject):
             _dbus_arg(self.notice_id, QMetaType.Type.UInt),
             'linux-manager',
             '建议切换至' + label,
-            '按当前供电和机身模式推荐。保存工作后可在硬件控制页确认，重启后生效。',
+            '按当前供电和机身模式推荐。保存工作后可在显卡模式页确认，重启后生效。',
             _dbus_arg(['open', '查看切换', 'later', '15 分钟后提醒', 'skip', '本次忽略'], QMetaType.Type.QStringList),
             {'desktop-entry': 'linux-manager'},
             15000,

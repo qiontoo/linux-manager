@@ -37,13 +37,14 @@ Item {
     readonly property string wallpaperError: AppearanceSettings.wallpaperError
     property real wallpaperBrightness: 0.5
 
-    readonly property color nativeBackgroundColor: nativeProbe.Kirigami.Theme.backgroundColor
-    readonly property color nativeAltBackgroundColor: nativeProbe.Kirigami.Theme.alternateBackgroundColor
-    readonly property color nativeTextColor: nativeProbe.Kirigami.Theme.textColor
-    readonly property color nativeDisabledTextColor: nativeProbe.Kirigami.Theme.disabledTextColor
-    readonly property color nativeHighlightColor: nativeProbe.Kirigami.Theme.highlightColor
-    readonly property color nativeHighlightedTextColor: nativeProbe.Kirigami.Theme.highlightedTextColor
-    readonly property color nativeLinkColor: nativeProbe.Kirigami.Theme.linkColor
+    // The backdrop is disabled for input. Read active colors independently of its state.
+    readonly property color nativeBackgroundColor: sysPalette.window
+    readonly property color nativeAltBackgroundColor: sysPalette.alternateBase
+    readonly property color nativeTextColor: sysPalette.windowText
+    readonly property color nativeDisabledTextColor: disabledPalette.windowText
+    readonly property color nativeHighlightColor: sysPalette.highlight
+    readonly property color nativeHighlightedTextColor: sysPalette.highlightedText
+    readonly property color nativeLinkColor: sysPalette.highlight
     readonly property string nativeFontFamily: nativeProbe.Kirigami.Theme.defaultFont.family
 
     readonly property bool systemDark: {
@@ -315,6 +316,7 @@ Item {
         visible: false
     }
 
+    SystemPalette { id: disabledPalette; colorGroup: SystemPalette.Disabled }
     SystemPalette {
         id: sysPalette
         colorGroup: SystemPalette.Active

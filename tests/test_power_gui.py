@@ -23,6 +23,7 @@ class _StubManagerBridge(QObject):
         super().__init__()
         self._data = data
         self._history = history
+        self.reboots = 0
 
     @pyqtProperty("QVariantMap", notify=powerChanged)
     def powerData(self) -> dict:
@@ -70,7 +71,7 @@ class _StubManagerBridge(QObject):
 
     @pyqtSlot()
     def rebootToWindows(self) -> None:
-        pass
+        self.reboots += 1
 
     @pyqtSlot(int)
     def terminateProcess(self, pid: int) -> None:
@@ -216,5 +217,15 @@ class TestPowerGui(unittest.TestCase):
                 view.show()
                 app.processEvents()
                 self.assertEqual(len(view.errors()), 0, [error.toString() for error in view.errors()])
+                root = view.rootObject()
+                self.assertEqual(root.property("gpuState"), "休眠")
+                button = root.findChild(QObject, "windowsButton")
+                self.assertTrue(button.property("visible"))
+                button.click()
+                app.processEvents()
+                dialog = root.findChild(QObject, "winRebootDialog")
+                self.assertTrue(dialog.property("visible"))
+                dialog.reject()
+                self.assertEqual(bridge.reboots, 0)
                 view.close()
                 view.setSource(QUrl())

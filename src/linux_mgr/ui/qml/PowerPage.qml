@@ -19,7 +19,6 @@ Kirigami.ScrollablePage {
     property var snap: (managerBridge && managerBridge.powerData) ? managerBridge.powerData : ({})
     property var history: (managerBridge && managerBridge.powerHistory) ? managerBridge.powerHistory : ({})
     property var rm: snap.rmechrevo || ({})
-    property var hw: snap.hardware || ({})
     property var sensors: snap.sensors || ({})
     property var cpu: snap.cpu || ({})
     property var mem: snap.memory || ({})
@@ -35,61 +34,6 @@ Kirigami.ScrollablePage {
     property string procTab: "memory"
     property var pendingKill: null
     property var selectedCleanupIds: ({ apt_cache: true, journal_logs: true, thumbnails: true, trash: false })
-
-    function loadColor(pct) {
-        if (pct >= 85) {
-            return "#d94343"
-        }
-        if (pct >= 65) {
-            return "#e08a1e"
-        }
-        if (pct < 40) {
-            return "#2eb860"
-        }
-        return "#3daee9"
-    }
-
-    function loadWord(pct) {
-        if (pct === undefined || pct === null) {
-            return "--"
-        }
-        if (pct >= 80) {
-            return "高载"
-        }
-        if (pct >= 45) {
-            return "中载"
-        }
-        return "轻载"
-    }
-
-    function tempColor(t) {
-        if (t >= 78) {
-            return "#d94343"
-        }
-        if (t >= 62) {
-            return "#e08a1e"
-        }
-        if (t >= 45) {
-            return "#2eb860"
-        }
-        return "#2ea3d6"
-    }
-
-    function tempWord(t) {
-        if (t === undefined || t === null) {
-            return "--"
-        }
-        if (t >= 78) {
-            return "过热"
-        }
-        if (t >= 62) {
-            return "偏热"
-        }
-        if (t >= 45) {
-            return "正常"
-        }
-        return "凉爽"
-    }
 
     function diskColor(pct) {
         if (pct >= 85) {
@@ -114,18 +58,6 @@ Kirigami.ScrollablePage {
         return mp || "磁盘"
     }
 
-    function shortTempLabel(item) {
-        var id = item.id || ""
-        if (id === "cpu") return "CPU"
-        if (id === "igpu") return "核显"
-        if (id === "dgpu_ec") return "独显传感"
-        if (id === "nvme") return "NVMe 固态"
-        if (id === "ram") return "DDR5 内存"
-        if (id === "wifi") return "Wi-Fi 网卡"
-        if (id === "acpi") return "主板 ACPI"
-        return item.label || id
-    }
-
     function formatShortSize(gb, mb) {
         if (gb !== undefined && gb !== null && gb < 1.0 && mb !== undefined && mb !== null) {
             return mb + "M"
@@ -136,454 +68,271 @@ Kirigami.ScrollablePage {
         return "--"
     }
 
-    function healthSummary() {
-        var parts = []
-        var ct = sensors.cpu_temp_c
-        if (ct !== undefined && ct !== null) {
-            if (ct >= 78) parts.push("整机偏烫")
-            else if (ct >= 62) parts.push("温度略高")
-            else if (ct >= 45) parts.push("温度舒适")
-            else parts.push("整机凉爽")
-        }
-        var cu = cpu.usage_percent
-        if (cu !== undefined && cu !== null) {
-            if (cu >= 80) parts.push("负载很高")
-            else if (cu >= 45) parts.push("中等负载")
-            else parts.push("负载很轻")
-        }
-        if (dgpu.power_state) {
-            parts.push(dgpu.sleeping ? "独显休眠省电" : "独显已唤醒")
-        }
-        return parts.length > 0 ? parts.join(" · ") : "正在采集设备状态…"
+    signal openGpu()
+    readonly property var gpuApps: snap.dgpu_apps || dgpuProcs
+    readonly property var rows: procTab === "gpu" ? gpuApps : (procTab === "cpu" ? procs.by_cpu : procs.by_memory) || []
+    readonly property string gpuState: dgpu.sleeping ? "休眠" : dgpu.power_state === "D0" ? "已通电" : "状态未知"
+    readonly property string outputName: ({direct: "独显直连", hybrid: "混合输出", integrated_only: "仅核显"})[rm.gpu_mode_code] || "显卡模式"
+    function temp(key, value) {
+        const t = value ?? (sensors.temperatures || []).find(item => item.id === key)?.temp_c
+        return t == null ? "—" : Math.round(t) + " °C"
     }
+    function pct(value) { return value == null ? "—" : Math.round(value) + "%" }
+    function rss(mb) { return mb >= 1024 ? (mb / 1024).toFixed(2) + " GiB" : Math.round(mb) + " MiB" }
 
-    function modeShortLabel() {
-        if (!rm.available) return "rmechrevo 离线"
-        if (rm.mode === "office") return "办公静音"
-        if (rm.mode === "balanced") return "均衡模式"
-        if (rm.mode === "turbo") return "狂暴模式"
-        return rm.mode_label || "未知"
+    component Detail: Controls.Label {
+        opacity: 0.75
+        font.pixelSize: 13
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        Layout.minimumWidth: 0
     }
-
-    component StatusPill: Rectangle {
-        property string pillText: ""
-        property string dotColor: "#2eb860"
-        property bool tinted: false
-
-        radius: 12
-        color: tinted
-            ? Qt.rgba(Qt.color(dotColor).r, Qt.color(dotColor).g, Qt.color(dotColor).b, 0.14)
-            : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.06)
-        border.width: 1
-        border.color: tinted
-            ? Qt.rgba(Qt.color(dotColor).r, Qt.color(dotColor).g, Qt.color(dotColor).b, 0.42)
-            : Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.12)
-        implicitHeight: 28
-        implicitWidth: pillRow.implicitWidth + 20
-
-        RowLayout {
-            id: pillRow
-            anchors.centerIn: parent
-            spacing: 6
-            Rectangle {
-                width: 8
-                height: 8
-                radius: 4
-                color: dotColor
+    component Meter: Kirigami.AbstractCard {
+        id: meter
+        required property string label
+        required property string thermal
+        required property string reading
+        required property string detail
+        required property string accent
+        required property string symbol
+        property var samples: []
+        property bool discrete: false
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        Layout.preferredWidth: 1
+        padding: 12
+        contentItem: ColumnLayout {
+            spacing: 8
+            RowLayout {
+                Layout.fillWidth: true
+                Rectangle {
+                    implicitWidth: 28; implicitHeight: 28; radius: 8
+                    color: Qt.alpha(meter.accent, 0.14)
+                    Kirigami.Icon {
+                        anchors.centerIn: parent
+                        source: meter.symbol; fallback: "computer"
+                        implicitWidth: 18; implicitHeight: 18
+                        isMask: true; color: meter.accent
+                    }
+                }
+                Controls.Label { text: meter.label; font.bold: true; Layout.fillWidth: true }
+                Controls.Label { text: meter.thermal; opacity: 0.85 }
             }
-            Controls.Label {
-                text: pillText
-                font.bold: tinted
-                font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 0.5)
-                color: tinted ? dotColor : Kirigami.Theme.textColor
+            RowLayout {
+                Layout.fillWidth: true
+                Controls.Label { text: meter.reading; font.pixelSize: meter.discrete ? 19 : 26; font.weight: Font.DemiBold }
+                Sparkline {
+                    visible: !meter.discrete
+                    Layout.minimumWidth: 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 32
+                    values: meter.samples
+                    lineColor: meter.accent
+                }
+                Item { Layout.fillWidth: true; visible: meter.discrete }
+                Controls.ToolButton {
+                    visible: meter.discrete
+                    text: (page.dgpuProcs.length || 0) + " 进程"
+                    Accessible.name: "查看使用独显的进程"
+                    onClicked: page.procTab = "gpu"
+                    Controls.ToolTip.visible: hovered
+                    Controls.ToolTip.text: "持有独显设备句柄的进程数，不代表渲染负载"
+                }
             }
-        }
-    }
-
-    component SpecChip: Rectangle {
-        property string label: ""
-        property string value: ""
-        visible: value.length > 0
-        radius: 8
-        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.045)
-        border.width: 1
-        border.color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.09)
-        implicitHeight: 26
-        implicitWidth: chipRow.implicitWidth + 18
-
-        RowLayout {
-            id: chipRow
-            anchors.centerIn: parent
-            spacing: 6
-            Controls.Label {
-                text: label
-                opacity: 0.58
-                font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-            }
-            Controls.Label {
-                text: value
-                font.bold: true
-                font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-            }
+            Detail { text: meter.detail; Layout.fillWidth: true }
         }
     }
 
     ColumnLayout {
-        spacing: Kirigami.Units.largeSpacing
-
-        // Top hero banner
+        spacing: 12
+        RowLayout {
+            Layout.fillWidth: true
+            Kirigami.Heading { level: 1; text: "电源与监控"; font.pointSize: 16; font.weight: Font.DemiBold; Layout.fillWidth: true }
+            Controls.ToolButton {
+                icon.name: "view-refresh"
+                text: "刷新"
+                display: Controls.AbstractButton.IconOnly
+                Controls.ToolTip.visible: hovered
+                Controls.ToolTip.text: text
+                onClicked: managerBridge.refreshPower()
+            }
+            Controls.Button {
+                objectName: "windowsButton"
+                visible: Boolean(page.winBoot && page.winBoot.boot_num)
+                text: "重启进 Windows"
+                icon.name: "system-reboot"
+                onClicked: winRebootDialog.open()
+            }
+        }
         Kirigami.AbstractCard {
             Layout.fillWidth: true
-            contentItem: ColumnLayout {
-                spacing: 10
-
-                GridLayout {
+            contentItem: GridLayout {
+                columns: page.narrow ? 1 : 2
+                columnSpacing: 10
+                rowSpacing: 8
+                RowLayout {
                     Layout.fillWidth: true
-                    columns: page.narrow ? 1 : 2
-                    columnSpacing: Kirigami.Units.largeSpacing
-                    rowSpacing: Kirigami.Units.smallSpacing
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        Kirigami.Heading {
-                            level: 2
-                            Layout.fillWidth: true
-                            wrapMode: Text.WordWrap
-                            text: hw.product_name || ((rm.hardware_info && rm.hardware_info.product_name)
-                                ? rm.hardware_info.product_name
-                                : "机械革命蛟龙")
-                        }
-                        Controls.Label {
-                            opacity: 0.78
-                            Layout.fillWidth: true
-                            wrapMode: Text.WordWrap
-                            text: page.healthSummary()
-                        }
-                    }
-
-                    Flow {
-                        Layout.alignment: page.narrow ? Qt.AlignLeft : Qt.AlignRight | Qt.AlignVCenter
-                        Layout.fillWidth: page.narrow
-                        spacing: 8
-
-                        StatusPill {
-                            dotColor: supply.ac_online ? "#2eb860" : ((supply.battery_capacity ?? 100) <= 20 ? "#d94343" : "#3daee9")
-                            pillText: (supply.battery_capacity ?? "--") + "% " + (supply.ac_online ? "已插电" : "电池")
-                        }
-
-                        StatusPill {
-                            dotColor: rm.mode === "turbo" ? "#e08a1e" : (rm.mode === "balanced" ? "#3daee9" : "#2eb860")
-                            pillText: page.modeShortLabel()
-                        }
-
-                        StatusPill {
-                            tinted: true
-                            dotColor: dgpu.sleeping ? "#2eb860" : "#e08a1e"
-                            pillText: dgpu.sleeping ? "独显休眠" : "独显唤醒"
-                        }
-                    }
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: 1
-                    visible: Boolean(hw.cpu_model || hw.dgpu_model || hw.nvme_model || hw.os_name)
-                    color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.08)
-                }
-
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    visible: Boolean(hw.cpu_model || hw.dgpu_model || hw.nvme_model || hw.os_name)
-
-                    SpecChip { label: "CPU"; value: hw.cpu_model || "" }
-                    SpecChip { label: "独显"; value: hw.dgpu_model || "" }
-                    SpecChip { label: "固态"; value: hw.nvme_model || "" }
-                    SpecChip { label: "系统"; value: hw.os_name || "" }
-                }
-            }
-        }
-
-        // Core 4 visual ring gauges with rolling sparklines
-        GridLayout {
-            Layout.fillWidth: true
-            columns: page.width < 520 ? 1 : (page.width < 880 ? 2 : 4)
-            rowSpacing: Kirigami.Units.largeSpacing
-            columnSpacing: Kirigami.Units.largeSpacing
-
-            // CPU
-            Kirigami.AbstractCard {
-                Layout.fillWidth: true
-                contentItem: ColumnLayout {
-                    spacing: 8
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Controls.Label { text: "CPU"; font.bold: true }
-                        Item { Layout.fillWidth: true }
-                        Controls.Label {
-                            text: page.loadWord(cpu.usage_percent)
-                            font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                            color: page.loadColor(cpu.usage_percent || 0)
-                            font.bold: true
-                        }
-                    }
-
-                    RingGauge {
-                        Layout.alignment: Qt.AlignHCenter
-                        value: (cpu.usage_percent !== undefined && cpu.usage_percent !== null) ? cpu.usage_percent : 0
-                        maxValue: 100
-                        accentColor: page.loadColor(cpu.usage_percent || 0)
-                        centerText: (cpu.usage_percent !== undefined && cpu.usage_percent !== null)
-                            ? (Math.round(cpu.usage_percent) + "%")
-                            : "--"
-                        unitText: "占用"
-                        ringSize: 104
-                    }
-
-                    Sparkline {
-                        Layout.fillWidth: true
-                        values: history.cpu || []
-                        maxValue: 100
-                        lineColor: page.loadColor(cpu.usage_percent || 0)
-                    }
-
+                    Kirigami.Icon { source: supply.ac_online ? "battery-charging" : "battery-good"; fallback: "battery"; implicitWidth: 24; implicitHeight: 24 }
                     Controls.Label {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        opacity: 0.72
-                        font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                        text: "睿频 " + (snap.cpu_boost === true ? "开" : (snap.cpu_boost === false ? "关" : "--"))
-                            + " · " + (cpu.cores || "--") + " 核"
+                        font.bold: true
+                        text: (supply.ac_online == null ? "供电未知" : supply.ac_online ? "已插电" : "使用电池") + "  " + page.pct(supply.battery_capacity)
+                    }
+                    Controls.Button {
+                        flat: true
+                        text: page.outputName + (rm.pending_gpu_mode ? " · 待重启" : "")
+                        icon.name: "video-display"
+                        onClicked: page.openGpu()
                     }
                 }
-            }
-
-            // Memory
-            Kirigami.AbstractCard {
-                Layout.fillWidth: true
-                contentItem: ColumnLayout {
-                    spacing: 8
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Controls.Label { text: "内存"; font.bold: true }
-                        Item { Layout.fillWidth: true }
-                        Controls.Label {
-                            text: (mem.used_gb !== undefined && mem.used_gb !== null) ? ("已用 " + mem.used_gb + "G") : "--"
-                            font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                            opacity: 0.72
+                RowLayout {
+                    Layout.fillWidth: page.narrow
+                    Layout.alignment: Qt.AlignRight
+                    spacing: 4
+                    Repeater {
+                        model: ["office", "balanced", "turbo", "custom"]
+                        delegate: ChoiceButton {
+                            required property string modelData
+                            required property int index
+                            Layout.fillWidth: page.narrow
+                            Layout.minimumWidth: 0
+                            text: ["办公", "均衡", "狂暴", "自定义"][index]
+                            enabled: !!rm.available
+                            checked: rm.mode === modelData
+                            onClicked: managerBridge.setChassisMode(modelData)
                         }
-                    }
-
-                    RingGauge {
-                        Layout.alignment: Qt.AlignHCenter
-                        value: (mem.used_percent !== undefined && mem.used_percent !== null) ? mem.used_percent : 0
-                        maxValue: 100
-                        accentColor: page.loadColor(mem.used_percent || 0)
-                        centerText: (mem.used_percent !== undefined && mem.used_percent !== null)
-                            ? (Math.round(mem.used_percent) + "%")
-                            : "--"
-                        unitText: "已用"
-                        ringSize: 104
-                    }
-
-                    Sparkline {
-                        Layout.fillWidth: true
-                        values: history.memory || []
-                        maxValue: 100
-                        lineColor: page.loadColor(mem.used_percent || 0)
-                    }
-
-                    Controls.Label {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        opacity: 0.72
-                        font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                        text: "共 " + (mem.total_gb ?? "--") + "G · Swap " + (mem.swap_used_gb ?? "--") + "G"
-                    }
-                }
-            }
-
-            // GPU (iGPU + dGPU sleep state)
-            Kirigami.AbstractCard {
-                Layout.fillWidth: true
-                contentItem: ColumnLayout {
-                    spacing: 8
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Controls.Label { text: "核显"; font.bold: true }
-                        Item { Layout.fillWidth: true }
-                        RowLayout {
-                            spacing: 4
-                            Rectangle {
-                                width: 7
-                                height: 7
-                                radius: 3.5
-                                color: dgpu.sleeping ? "#2eb860" : "#e08a1e"
-                            }
-                            Controls.Label {
-                                text: dgpu.sleeping ? "独显休眠" : "独显唤醒"
-                                font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                                color: dgpu.sleeping ? "#2eb860" : "#e08a1e"
-                                font.bold: true
-                            }
-                        }
-                    }
-
-                    RingGauge {
-                        Layout.alignment: Qt.AlignHCenter
-                        value: (igpu.usage_percent !== undefined && igpu.usage_percent !== null) ? igpu.usage_percent : 0
-                        maxValue: 100
-                        accentColor: page.loadColor(igpu.usage_percent || 0)
-                        centerText: (igpu.usage_percent !== undefined && igpu.usage_percent !== null)
-                            ? (Math.round(igpu.usage_percent) + "%")
-                            : "--"
-                        unitText: "负载"
-                        ringSize: 104
-                    }
-
-                    Sparkline {
-                        Layout.fillWidth: true
-                        values: history.igpu || []
-                        maxValue: 100
-                        lineColor: page.loadColor(igpu.usage_percent || 0)
-                    }
-
-                    Controls.Label {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        opacity: 0.72
-                        font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                        text: "显存 " + (igpu.vram_percent !== undefined && igpu.vram_percent !== null ? Math.round(igpu.vram_percent) : "--")
-                            + "% (" + (igpu.vram_used_mb ?? "--") + "M)"
-                    }
-                }
-            }
-
-            // APU Power & Thermal Trend
-            Kirigami.AbstractCard {
-                Layout.fillWidth: true
-                contentItem: ColumnLayout {
-                    spacing: 8
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Controls.Label { text: "功耗"; font.bold: true }
-                        Item { Layout.fillWidth: true }
-                        Controls.Label {
-                            text: (sensors.cpu_temp_c !== undefined && sensors.cpu_temp_c !== null)
-                                ? (Math.round(sensors.cpu_temp_c) + "°C")
-                                : "--°C"
-                            font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                            color: page.tempColor(sensors.cpu_temp_c || 0)
-                            font.bold: true
-                        }
-                    }
-
-                    RingGauge {
-                        Layout.alignment: Qt.AlignHCenter
-                        value: (sensors.apu_ppt_w !== undefined && sensors.apu_ppt_w !== null) ? sensors.apu_ppt_w : 0
-                        maxValue: 100
-                        accentColor: page.tempColor(sensors.cpu_temp_c || 0)
-                        centerText: (sensors.apu_ppt_w !== undefined && sensors.apu_ppt_w !== null)
-                            ? (Math.round(sensors.apu_ppt_w) + "W")
-                            : "--"
-                        unitText: "APU"
-                        ringSize: 104
-                    }
-
-                    Sparkline {
-                        Layout.fillWidth: true
-                        values: history.temp || []
-                        maxValue: 100
-                        lineColor: page.tempColor(sensors.cpu_temp_c || 0)
-                    }
-
-                    Controls.Label {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignHCenter
-                        opacity: 0.72
-                        font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                        text: "双风扇 " + (sensors.fan_main_rpm ?? "--") + " / " + (sensors.fan_secondary_rpm ?? "--") + " RPM"
                     }
                 }
             }
         }
-
-        // Visual detail row: Thermal heat bars & Disk capacity bars
         GridLayout {
             Layout.fillWidth: true
-            columns: page.narrow ? 1 : 2
-            rowSpacing: Kirigami.Units.largeSpacing
-            columnSpacing: Kirigami.Units.largeSpacing
-
-            // Left: Temperatures heat bar card
+            columns: page.width >= 820 ? 4 : (page.width >= 410 ? 2 : 1)
+            uniformCellWidths: true
+            columnSpacing: 10
+            rowSpacing: 10
+            Meter {
+                label: "CPU"; symbol: "cpu"; accent: "#368ee8"
+                thermal: page.temp("cpu", sensors.cpu_temp_c)
+                reading: page.pct(cpu.usage_percent)
+                samples: history.cpu || []
+                detail: "APU " + (sensors.apu_ppt_w == null ? "—" : sensors.apu_ppt_w.toFixed(1) + " W") + "  ·  睿频" + (snap.cpu_boost == null ? "未知" : snap.cpu_boost ? "开" : "关")
+            }
+            Meter {
+                label: "内存"; symbol: "memory"; accent: "#9470d9"
+                thermal: page.temp("ram", sensors.ram_temp_c)
+                reading: page.pct(mem.used_percent)
+                samples: history.memory || []
+                detail: (mem.used_gb ?? "—") + " / " + (mem.total_gb ?? "—") + " GiB"
+            }
+            Meter {
+                label: "核显"; symbol: "video-display"; accent: "#15aa95"
+                thermal: page.temp("igpu", sensors.igpu_temp_c)
+                reading: page.pct(igpu.usage_percent)
+                samples: history.igpu || []
+                detail: "显存 " + (igpu.vram_used_mb ?? "—") + " / " + (igpu.vram_total_mb ?? "—") + " MiB"
+            }
+            Meter {
+                label: "独显"; symbol: "video-display"; accent: "#d98d32"
+                discrete: true
+                thermal: dgpu.sleeping ? "—" : page.temp("dgpu_ec", sensors.uniwill_gpu_temp_c)
+                reading: page.gpuState
+                detail: dgpu.sleeping ? "休眠中，暂停采样" : "利用率不可用  ·  " + (dgpu.power_state || "—")
+            }
+        }
+        Flow {
+            Layout.fillWidth: true
+            spacing: 16
+            Detail { text: "风扇  " + (sensors.fan_main_rpm ?? "—") + " / " + (sensors.fan_secondary_rpm ?? "—") + " RPM" }
+            Detail { text: "固态  " + page.temp("nvme", sensors.nvme_temp_c) }
+            Detail { text: "主板  " + page.temp("acpi", sensors.acpi_temp_c) }
+            Detail { text: "网卡  " + page.temp("wifi", sensors.wifi_temp_c) }
+            Detail { text: "交换空间  " + (mem.swap_used_gb ?? "—") + " / " + (mem.swap_total_gb ?? "—") + " GiB" }
+        }
+        GridLayout {
+            Layout.fillWidth: true
+            columns: page.width < 850 ? 1 : 2
+            columnSpacing: 12
+            rowSpacing: 12
             Kirigami.AbstractCard {
                 Layout.fillWidth: true
+                Layout.preferredWidth: 480
+                Layout.minimumWidth: 0
                 Layout.alignment: Qt.AlignTop
                 contentItem: ColumnLayout {
-                    spacing: 12
-                    Kirigami.Heading { level: 3; text: "各部位温度" }
-
-                    Controls.Label {
-                        visible: !(sensors.temperatures && sensors.temperatures.length > 0)
-                        opacity: 0.65
-                        text: "暂未读取到温度传感器"
+                    spacing: 7
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Kirigami.Heading { level: 3; text: page.procTab === "gpu" ? "独显应用" : "应用 TOP 5"; Layout.fillWidth: true }
+                        Repeater {
+                            model: ["memory", "cpu", "gpu"]
+                            delegate: ChoiceButton {
+                                required property string modelData
+                                required property int index
+                                text: ["内存", "CPU", "独显"][index]
+                                checked: page.procTab === modelData
+                                onClicked: page.procTab = modelData
+                            }
+                        }
                     }
-
+                    Detail {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: page.procTab === "gpu" ? (dgpu.sleeping ? "独显休眠中" : "列出持有独显设备句柄的应用，可能处于空闲状态。")
+                            : page.procTab === "cpu" ? "启动以来的平均 CPU 用量，单核满载为 100%" : "按应用汇总 RSS，共享内存可能重复计算"
+                    }
+                    Controls.Label { visible: !page.rows.length && !(page.procTab === "gpu" && dgpu.sleeping); text: "暂无数据"; opacity: 0.7 }
                     Repeater {
-                        model: sensors.temperatures || []
+                        model: page.rows
                         delegate: RowLayout {
+                            id: appRow
                             required property var modelData
                             Layout.fillWidth: true
-                            spacing: 10
-
-                            Controls.Label {
-                                Layout.preferredWidth: 74
-                                text: page.shortTempLabel(modelData)
-                                opacity: 0.85
-                                elide: Text.ElideRight
+                            spacing: 8
+                            Kirigami.Icon {
+                                source: appRow.modelData.icon || "utilities-terminal"
+                                fallback: "application-x-executable"
+                                implicitWidth: 24; implicitHeight: 24
                             }
-
-                            Rectangle {
-                                id: heatTrack
+                            Controls.Label {
                                 Layout.fillWidth: true
-                                Layout.minimumWidth: 60
-                                height: 10
-                                radius: 5
-                                color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.10)
-
-                                Rectangle {
-                                    height: parent.height
-                                    radius: 5
-                                    color: page.tempColor(modelData.temp_c)
-                                    width: Math.max(
-                                        8,
-                                        parent.width * Math.max(0.08, Math.min(1.0, ((modelData.temp_c || 0) - 20) / 75))
-                                    )
-                                    Behavior on width {
-                                        NumberAnimation { duration: 280; easing.type: Easing.OutCubic }
-                                    }
-                                }
+                                Layout.minimumWidth: 0
+                                elide: Text.ElideRight
+                                textFormat: Text.PlainText
+                                text: appRow.modelData.name || "未知"
                             }
-
+                            Detail { text: (appRow.modelData.count || 1) + " 进程" }
                             Controls.Label {
-                                Layout.preferredWidth: 82
+                                visible: page.procTab !== "gpu"
+                                font.weight: Font.DemiBold
                                 horizontalAlignment: Text.AlignRight
-                                font.bold: true
-                                color: page.tempColor(modelData.temp_c)
-                                text: Math.round(modelData.temp_c) + "°C · " + page.tempWord(modelData.temp_c)
+                                Layout.preferredWidth: 82
+                                text: page.procTab === "cpu" ? (appRow.modelData.cpu_percent ?? 0) + "%" : page.rss(appRow.modelData.rss_mb || 0)
+                            }
+                            Controls.ToolButton {
+                                icon.name: "view-more-symbolic"
+                                display: Controls.AbstractButton.IconOnly
+                                objectName: "processDetails"
+                                text: "查看进程"
+                                Controls.ToolTip.visible: hovered
+                                Controls.ToolTip.text: text
+                                onClicked: {
+                                    processDialog.group = appRow.modelData
+                                    processDialog.open()
+                                }
                             }
                         }
                     }
                 }
             }
-
-            // Right: Disk capacity visual bars card
+            // Storage
             Kirigami.AbstractCard {
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignTop
+                Layout.preferredWidth: 390
+                Layout.fillHeight: page.procTab !== "gpu" && page.width >= 850
+                Layout.minimumWidth: 0
                 contentItem: ColumnLayout {
-                    spacing: 14
+                    spacing: 16
                     RowLayout {
                         Layout.fillWidth: true
                         Kirigami.Heading { level: 3; text: "磁盘空间" }
@@ -617,6 +366,8 @@ Kirigami.ScrollablePage {
 
                                 Controls.Label {
                                     text: page.diskTitle(modelData.mountpoint)
+                                    Layout.maximumWidth: 128
+                                    elide: Text.ElideRight
                                     font.bold: true
                                 }
                                 Controls.Label {
@@ -639,7 +390,7 @@ Kirigami.ScrollablePage {
 
                             Rectangle {
                                 Layout.fillWidth: true
-                                height: 10
+                                height: 7
                                 radius: 5
                                 color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.10)
 
@@ -662,141 +413,6 @@ Kirigami.ScrollablePage {
             }
         }
 
-        // Process monitor ("内鬼进程") card
-        Kirigami.AbstractCard {
-            Layout.fillWidth: true
-            contentItem: ColumnLayout {
-                spacing: 10
-
-                GridLayout {
-                    Layout.fillWidth: true
-                    columns: page.narrow ? 1 : 2
-                    columnSpacing: Kirigami.Units.largeSpacing
-                    rowSpacing: 6
-
-                    Kirigami.Heading { level: 3; text: "进程与独显占用" }
-
-                    Flow {
-                        Layout.alignment: page.narrow ? Qt.AlignLeft : Qt.AlignRight | Qt.AlignVCenter
-                        spacing: 6
-
-                        Controls.Button {
-                            text: "内存 Top 5"
-                            highlighted: page.procTab === "memory"
-                            onClicked: page.procTab = "memory"
-                        }
-                        Controls.Button {
-                            text: "CPU Top 5"
-                            highlighted: page.procTab === "cpu"
-                            onClicked: page.procTab = "cpu"
-                        }
-                        Controls.Button {
-                            text: "独显占用 (" + page.dgpuProcs.length + ")"
-                            highlighted: page.procTab === "dgpu"
-                            onClicked: page.procTab = "dgpu"
-                        }
-                    }
-                }
-
-                // Memory / CPU rows
-                Repeater {
-                    model: page.procTab === "memory" ? (page.procs.by_memory || [])
-                        : (page.procTab === "cpu" ? (page.procs.by_cpu || []) : [])
-                    delegate: RowLayout {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        spacing: 10
-
-                        Controls.Label {
-                            Layout.preferredWidth: page.narrow ? 110 : 160
-                            elide: Text.ElideRight
-                            font.bold: true
-                            text: modelData.name || "?"
-                        }
-                        Controls.Label {
-                            Layout.preferredWidth: 66
-                            opacity: 0.55
-                            font.pixelSize: 11
-                            text: "PID " + modelData.pid
-                        }
-                        Rectangle {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 50
-                            height: 8
-                            radius: 4
-                            color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.09)
-                            Rectangle {
-                                height: parent.height
-                                radius: 4
-                                color: page.procTab === "cpu" ? page.loadColor(modelData.cpu_percent || 0) : "#3daee9"
-                                width: Math.max(
-                                    6,
-                                    parent.width * Math.max(0.03, Math.min(1.0,
-                                        page.procTab === "cpu"
-                                            ? ((modelData.cpu_percent || 0) / 100)
-                                            : ((modelData.rss_mb || 0) / Math.max(512, (mem.total_gb || 16) * 1024 * 0.25))
-                                    ))
-                                )
-                            }
-                        }
-                        Controls.Label {
-                            Layout.preferredWidth: 74
-                            horizontalAlignment: Text.AlignRight
-                            font.bold: true
-                            text: page.procTab === "cpu"
-                                ? ((modelData.cpu_percent ?? 0) + "%")
-                                : (modelData.rss_mb >= 1024 ? ((modelData.rss_mb / 1024).toFixed(1) + "G") : (Math.round(modelData.rss_mb || 0) + "M"))
-                        }
-                        Controls.ToolButton {
-                            text: "结束"
-                            onClicked: {
-                                page.pendingKill = modelData
-                                killDialog.open()
-                            }
-                        }
-                    }
-                }
-
-                // dGPU processes list
-                Controls.Label {
-                    visible: page.procTab === "dgpu" && page.dgpuProcs.length === 0
-                    opacity: 0.72
-                    wrapMode: Text.WordWrap
-                    text: dgpu.sleeping
-                        ? "当前独显处于 D3cold 深度休眠状态，没有进程占用独显。"
-                        : "未检测到当前用户进程直接持有 /dev/nvidia* 设备句柄（可能是系统服务或内核维持 D0）。"
-                }
-
-                Repeater {
-                    model: page.procTab === "dgpu" ? page.dgpuProcs : []
-                    delegate: RowLayout {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        spacing: 10
-                        Rectangle { width: 8; height: 8; radius: 4; color: "#e08a1e" }
-                        Controls.Label {
-                            Layout.fillWidth: true
-                            font.bold: true
-                            elide: Text.ElideRight
-                            text: modelData.name || "?"
-                        }
-                        Controls.Label {
-                            opacity: 0.65
-                            text: "PID " + modelData.pid
-                        }
-                        Controls.ToolButton {
-                            text: "结束"
-                            onClicked: {
-                                page.pendingKill = modelData
-                                killDialog.open()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bottom compact controls card
         Kirigami.AbstractCard {
             Layout.fillWidth: true
             contentItem: ColumnLayout {
@@ -804,16 +420,18 @@ Kirigami.ScrollablePage {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    Kirigami.Heading { level: 3; text: "场景模式与快捷切换" }
-                    Item { Layout.fillWidth: true }
+                    Kirigami.Heading { level: 3; text: "快捷设置" }
                     Controls.Label {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignRight
+                        elide: Text.ElideRight
                         opacity: 0.65
                         font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                        text: (disp.mode || "") + (disp.brightness_percent !== undefined && disp.brightness_percent !== null ? (" · 亮度 " + disp.brightness_percent + "%") : "")
+                        text: [disp.mode, disp.brightness_percent != null ? "亮度 " + disp.brightness_percent + "%" : ""].filter(Boolean).join(" · ")
                     }
                 }
 
-                // Scene presets + Windows reboot
+                // Scene presets
                 Flow {
                     Layout.fillWidth: true
                     spacing: 8
@@ -833,53 +451,14 @@ Kirigami.ScrollablePage {
                         icon.name: "speedometer"
                         onClicked: managerBridge.applyScenePreset("turbo_perf")
                     }
-                    Controls.Button {
-                        visible: Boolean(page.winBoot && page.winBoot.boot_num)
-                        text: "重启进 Windows"
-                        icon.name: "system-reboot"
-                        onClicked: winRebootDialog.open()
-                    }
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: 1
-                    color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.08)
-                }
-
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    Controls.Button {
-                        text: "办公静音"
-                        highlighted: rm.mode === "office"
-                        onClicked: managerBridge.setChassisMode("office")
-                    }
-                    Controls.Button {
-                        text: "均衡"
-                        highlighted: rm.mode === "balanced"
-                        onClicked: managerBridge.setChassisMode("balanced")
-                    }
-                    Controls.Button {
-                        text: "狂暴"
-                        highlighted: rm.mode === "turbo"
-                        onClicked: managerBridge.setChassisMode("turbo")
-                    }
-
-                    Controls.Button {
-                        text: "自定义"
-                        highlighted: rm.mode === "custom"
-                        onClicked: managerBridge.setChassisMode("custom")
-                    }
-                    Controls.Button {
+                    ChoiceButton {
                         text: "60 Hz"
-                        highlighted: Boolean(disp.mode && disp.mode.indexOf("@60") !== -1)
+                        checked: Boolean(disp.mode && disp.mode.indexOf("@60") !== -1)
                         onClicked: managerBridge.setRefreshRate(60)
                     }
-                    Controls.Button {
+                    ChoiceButton {
                         text: "240 Hz"
-                        highlighted: Boolean(disp.mode && disp.mode.indexOf("@240") !== -1)
+                        checked: Boolean(disp.mode && disp.mode.indexOf("@240") !== -1)
                         onClicked: managerBridge.setRefreshRate(240)
                     }
 
@@ -908,29 +487,65 @@ Kirigami.ScrollablePage {
                         }
                     }
 
-                    Controls.Button {
+                    ChoiceButton {
                         text: "充满 100%"
-                        highlighted: Boolean(rm.battery_info && rm.battery_info.limit_mode === 0)
+                        checked: Boolean(rm.battery_info && rm.battery_info.limit_mode === 0)
                         onClicked: managerBridge.setBatteryLimit(0)
                     }
-                    Controls.Button {
+                    ChoiceButton {
                         text: "养护 80%"
-                        highlighted: Boolean(rm.battery_info && rm.battery_info.limit_mode === 1)
+                        checked: Boolean(rm.battery_info && rm.battery_info.limit_mode === 1)
                         onClicked: managerBridge.setBatteryLimit(1)
                     }
-                    Controls.Button {
+                    ChoiceButton {
                         text: "长效 60%"
-                        highlighted: Boolean(rm.battery_info && rm.battery_info.limit_mode === 2)
+                        checked: Boolean(rm.battery_info && rm.battery_info.limit_mode === 2)
                         onClicked: managerBridge.setBatteryLimit(2)
                     }
                 }
 
-                Controls.Label {
-                    Layout.fillWidth: true
-                    wrapMode: Text.WordWrap
-                    opacity: 0.58
-                    font.pointSize: Math.max(8, Kirigami.Theme.defaultFont.pointSize - 1)
-                    text: "仅通过 sysfs / /proc 读取独显状态与占用，绝不调用 nvidia-smi 唤醒独显"
+            }
+        }
+        Detail {
+            Layout.fillWidth: true
+            readonly property var hw: page.snap.hardware || ({})
+            text: [hw.cpu_model, hw.dgpu_model, hw.nvme_model, hw.os_name].filter(Boolean).join("   ·   ")
+            visible: text.length > 0
+            wrapMode: Text.Wrap
+        }
+    }
+
+    Controls.Dialog {
+        id: processDialog
+        objectName: "processDialog"
+        property var group: null
+        parent: Controls.Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: (group?.name || "应用") + " · 进程"
+        width: Math.min(470, page.width - 24)
+        height: Math.min(page.height - 24, 132 + processList.count * 42)
+        standardButtons: Controls.Dialog.Close
+        contentItem: ListView {
+            id: processList
+            objectName: "processList"
+            clip: true
+            model: processDialog.group?.members || []
+            Controls.ScrollBar.vertical: Controls.ScrollBar {}
+            delegate: RowLayout {
+                required property var modelData
+                width: processList.width - 14
+                height: 42
+                Controls.Label { text: modelData.name; textFormat: Text.PlainText; Layout.fillWidth: true; elide: Text.ElideRight }
+                Detail { visible: modelData.rss_mb != null; text: page.rss(modelData.rss_mb || 0) }
+                Detail { text: "PID " + modelData.pid }
+                Controls.Button {
+                    text: "结束…"
+                    onClicked: {
+                        page.pendingKill = modelData
+                        processDialog.close()
+                        killDialog.open()
+                    }
                 }
             }
         }
@@ -939,6 +554,7 @@ Kirigami.ScrollablePage {
     // Confirm reboot to Windows dialog
     Controls.Dialog {
         id: winRebootDialog
+        objectName: "winRebootDialog"
         implicitHeight: 205
         parent: Controls.Overlay.overlay
         anchors.centerIn: parent
@@ -956,6 +572,7 @@ Kirigami.ScrollablePage {
     // Confirm terminate process dialog
     Controls.Dialog {
         id: killDialog
+        implicitHeight: 205
         parent: Controls.Overlay.overlay
         anchors.centerIn: parent
         modal: true
@@ -971,6 +588,7 @@ Kirigami.ScrollablePage {
         onRejected: page.pendingKill = null
         contentItem: Controls.Label {
             wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
             text: page.pendingKill
                 ? ("确定向进程 " + page.pendingKill.name + " (PID " + page.pendingKill.pid + ") 发送温和结束信号 (SIGTERM) 吗？")
                 : ""

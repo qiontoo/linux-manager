@@ -364,11 +364,11 @@ if QObject is not None:
                             assert notified == [("direct", 2)], notified
                             assert any("建议切换至独显直连" in r for r in res.history), res.history
 
-                            # ActionInvoked: open -> show(7), later -> schedule 15 min reminder
+                            # ActionInvoked: open -> show('Gpu'), later -> schedule 15 min reminder
                             res.notice_id = 42
                             res.notice_want = "direct"
                             res.on_notice_action(42, "open")
-                            assert shown_tabs == [7], shown_tabs
+                            assert shown_tabs == ["Gpu"], shown_tabs
                             assert res.notice_id == 0
 
                             res.notice_id = 43

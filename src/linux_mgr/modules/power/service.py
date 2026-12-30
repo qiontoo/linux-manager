@@ -10,6 +10,7 @@ from linux_mgr.core.config import load_config
 from linux_mgr.modules.power import gpu, tuning
 from linux_mgr.core.privilege import run_privileged
 from linux_mgr.modules.power.rmechrevo import get_full_status, set_battery_limit, set_mode
+from linux_mgr.modules.power.top_apps import group_gpu_clients
 from linux_mgr.modules.power.sensors import (
     detect_internal_display_output,
     find_windows_boot_entry,
@@ -45,6 +46,7 @@ def get_power_snapshot(include_display: bool = True) -> dict[str, Any]:
     disks = read_disk_metrics()
     supply = read_ac_battery()
     dgpu_state = read_dgpu_power_state(dgpu_addr)
+    clients = [] if dgpu_state.lower() == "d3cold" else read_dgpu_processes()
     cpu_boost = read_cpu_boost()
     backlight_pct = read_backlight_percent()
     profile = read_power_profile()
@@ -65,7 +67,8 @@ def get_power_snapshot(include_display: bool = True) -> dict[str, Any]:
         "igpu": igpu,
         "disks": disks,
         "processes": read_top_processes(limit=5),
-        "dgpu_processes": [] if dgpu_state.lower() == "d3cold" else read_dgpu_processes(),
+        "dgpu_processes": clients,
+        "dgpu_apps": group_gpu_clients(clients),
         "windows_boot": find_windows_boot_entry(),
         "supply": supply,
         "dgpu": {

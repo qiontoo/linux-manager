@@ -542,7 +542,8 @@ if QObject is not None:
                     view.close()
                     view.setSource(QUrl())
 
-            source = qml.read_text(encoding="utf-8")
+            self.assertNotIn("SwitchGpuMode", qml.read_text(encoding="utf-8"))
+            source = qml.with_name("MuxCard.qml").read_text(encoding="utf-8")
             self.assertIn('managerBridge.hardwareAction("SwitchGpuMode"', source)
             self.assertIn("确认取消 MUX 待重启切换", source)
             self.assertIn("必须重启电脑后才生效", source)

@@ -5,7 +5,7 @@ import org.kde.kirigami as Kirigami
 
 Kirigami.Page {
     id: page
-    title: "配置与备份"
+    title: "配置与恢复"
     property string sectionKey: "scripts"
     readonly property bool scripts: sectionKey === "scripts"
     readonly property bool backups: sectionKey === "backups"
@@ -35,7 +35,7 @@ Kirigami.Page {
                 Kirigami.Heading {
                     level: 2
                     Layout.fillWidth: true
-                    text: "配置与备份"
+                    text: "配置与恢复"
                 }
                 Rectangle {
                     radius: 10
@@ -74,9 +74,9 @@ Kirigami.Page {
             spacing: 6
             Repeater {
                 model: [
-                    { key: "scripts", label: "脚本" },
-                    { key: "services", label: "服务" },
-                    { key: "backups", label: "快照" }
+                    { key: "scripts", label: "脚本清单" },
+                    { key: "services", label: "服务清单" },
+                    { key: "backups", label: "备份快照" }
                 ]
                 delegate: Controls.Button {
                     required property var modelData

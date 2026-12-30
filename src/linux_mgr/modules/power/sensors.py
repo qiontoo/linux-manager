@@ -437,45 +437,9 @@ def read_hardware_info(rmechrevo_hw: dict[str, Any] | None = None) -> dict[str, 
 
 
 def read_top_processes(limit: int = 5) -> dict[str, list[dict[str, Any]]]:
-    try:
-        proc = subprocess.run(
-            ["ps", "-eo", "pid=,comm=,pcpu=,pmem=,rss=", "--no-headers"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-    except Exception:
-        return {"by_memory": [], "by_cpu": []}
-    if proc.returncode != 0:
-        return {"by_memory": [], "by_cpu": []}
+    from linux_mgr.modules.power.top_apps import read_top_processes as _read_top_processes
 
-    rows: list[dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        try:
-            pid = int(parts[0])
-            name = parts[1]
-            cpu_pct = round(float(parts[2]), 1)
-            mem_pct = round(float(parts[3]), 1)
-            rss_kb = int(parts[4])
-        except ValueError:
-            continue
-        rows.append(
-            {
-                "pid": pid,
-                "name": name,
-                "cpu_percent": cpu_pct,
-                "mem_percent": mem_pct,
-                "rss_mb": round(rss_kb / 1024.0, 1),
-            }
-        )
-
-    by_memory = sorted(rows, key=lambda r: r["rss_mb"], reverse=True)[:limit]
-    by_cpu = sorted(rows, key=lambda r: r["cpu_percent"], reverse=True)[:limit]
-    return {"by_memory": by_memory, "by_cpu": by_cpu}
+    return _read_top_processes(limit=limit)
 
 
 def read_dgpu_processes(proc_root: Path = Path("/proc")) -> list[dict[str, Any]]:
