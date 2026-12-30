@@ -38,6 +38,7 @@ from linux_mgr.modules.apps.service import (
     register_app,
     remove_app,
     run_update,
+    set_discover_ignored,
 )
 
 
@@ -240,7 +241,7 @@ def _format_updates_text(report: dict[str, Any]) -> str:
 
 def _format_discover_text(items: list[dict[str, Any]]) -> str:
     if not items:
-        return "未发现新的未纳管软件（本地 .deb / ~/.local/opt / AppImage 均已同步）。"
+        return "未发现新的未纳管软件（本地 .deb / 插件 / 源码工具 / opt / bin / AppImage 均已同步）。"
     lines = [f"发现 {len(items)} 个未纳管软件："]
     current_group = None
     for item in items:
@@ -249,7 +250,13 @@ def _format_discover_text(items: list[dict[str, Any]]) -> str:
             lines.append(f"\n[{grp}]")
             current_group = grp
         ver = f", v={item['version']}" if item.get("version") else ""
-        lines.append(f"  - {item['id']} ({item['source']}{ver}) -> {item.get('install_dir', '')}")
+        repo = item.get("github_repo") or item.get("gitea_repo") or ""
+        badge = "可查更新" if item.get("ready_level") == "ready" else "待补源"
+        repo_str = f" [{repo}]" if repo else ""
+        ign = " [已忽略]" if item.get("ignored") else ""
+        lines.append(f"  - [{badge}]{ign} {item['id']} ({item['source']}{ver}){repo_str} -> {item.get('install_dir', '')}")
+        for unit in item.get("related_units") or []:
+            lines.append(f"      ↳ 关联单元: {unit['unit']} ({unit.get('kind', 'service')})")
     return "\n".join(lines)
 
 
@@ -397,8 +404,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_chk.add_argument("--refresh-apt", action="store_true", help="检查前先执行 apt-get update 刷新本地索引")
     p_apps_chk.add_argument("--json", action="store_true", dest="json_flag")
 
-    p_apps_disc = apps_sub.add_parser("discover", help="扫描未纳管的本地 .deb / opt / AppImage 软件")
+    p_apps_disc = apps_sub.add_parser("discover", help="扫描未纳管的本地 .deb / 插件 / 源码工具 / opt / bin / AppImage 软件")
     p_apps_disc.add_argument("--auto-register", action="store_true", help="将发现的软件自动写入 apps.toml")
+    p_apps_disc.add_argument("--with-services", action="store_true", help="配合 --auto-register 一并登记关联的 systemd 用户单元")
+    p_apps_disc.add_argument("--ignore", default="", help="将指定候选 ID 加入忽略名单")
+    p_apps_disc.add_argument("--unignore", default="", help="将指定候选 ID 移出忽略名单")
+    p_apps_disc.add_argument("--show-ignored", action="store_true", help="同时显示已忽略的候选软件")
     p_apps_disc.add_argument("--dry-run", action="store_true")
     p_apps_disc.add_argument("--json", action="store_true", dest="json_flag")
 
@@ -627,27 +638,58 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(report if as_json else _format_updates_text(report), as_json)
                 return 0
             if args.apps_cmd == "discover":
-                discovered = discover_unmanaged_apps()
+                if args.ignore:
+                    res = set_discover_ignored(args.ignore, ignored=True, dry_run=args.dry_run)
+                    _emit(res if as_json else f"已忽略候选软件：{args.ignore}", as_json)
+                    return 0
+                if args.unignore:
+                    res = set_discover_ignored(args.unignore, ignored=False, dry_run=args.dry_run)
+                    _emit(res if as_json else f"已取消忽略候选软件：{args.unignore}", as_json)
+                    return 0
+                discovered = discover_unmanaged_apps(include_ignored=args.show_ignored)
                 if args.auto_register and discovered:
-                    registered = [
-                        register_app(
-                            app_id=item["id"],
-                            name=item["name"],
-                            source=item["source"],
-                            group=item.get("group", "其他"),
-                            install_dir=item.get("install_dir", ""),
-                            launch_cmd=item.get("launch_cmd", ""),
-                            desktop_id=item.get("desktop_id", ""),
-                            version_cmd=item.get("version_cmd", ""),
-                            github_repo=item.get("github_repo", ""),
-                            update_cmd=item.get("update_cmd", ""),
-                            update_note=item.get("update_note", ""),
-                            description=item.get("description", ""),
-                            dry_run=args.dry_run,
+                    registered = []
+                    registered_services = []
+                    for item in discovered:
+                        if item.get("ignored"):
+                            continue
+                        registered.append(
+                            register_app(
+                                app_id=item["id"],
+                                name=item["name"],
+                                source=item["source"],
+                                group=item.get("group", "其他"),
+                                install_dir=item.get("install_dir", ""),
+                                launch_cmd=item.get("launch_cmd", ""),
+                                desktop_id=item.get("desktop_id", ""),
+                                version_cmd=item.get("version_cmd", ""),
+                                github_repo=item.get("github_repo", ""),
+                                gitea_repo=item.get("gitea_repo", ""),
+                                update_cmd=item.get("update_cmd", ""),
+                                update_note=item.get("update_note", ""),
+                                description=item.get("description", ""),
+                                dry_run=args.dry_run,
+                            )
                         )
-                        for item in discovered
-                    ]
-                    payload = {"discovered": discovered, "registered": registered, "dry_run": args.dry_run}
+                        if args.with_services:
+                            for unit in item.get("related_units") or []:
+                                registered_services.append(
+                                    register_service(
+                                        svc_id=unit["id"],
+                                        name=f"{item['name']} · {unit['unit']}",
+                                        unit=unit["unit"],
+                                        scope=unit.get("scope", "user"),
+                                        group="输入法与同步" if item.get("group") == "输入法与插件" else "关联服务",
+                                        description=unit.get("description", ""),
+                                        dry_run=args.dry_run,
+                                    )
+                                )
+                    payload = {
+                        "discovered": discovered,
+                        "registered": registered,
+                        "registered_services": registered_services,
+                        "dry_run": args.dry_run,
+                    }
                     _emit(payload if as_json else f"已处理 {len(registered)} 个新发现软件。", as_json)
                 else:
                     _emit(discovered if as_json else _format_discover_text(discovered), as_json)

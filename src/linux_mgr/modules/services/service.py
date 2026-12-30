@@ -162,7 +162,7 @@ def list_services(
     if view in ("user", "system"):
         base = ["systemctl", "--user"] if view == "user" else ["systemctl"]
         proc = subprocess.run(
-            [*base, "list-units", "--type=service", "--all", "--no-legend", "--no-pager", "--plain"],
+            [*base, "list-units", "--type=service,timer", "--all", "--no-legend", "--no-pager", "--plain"],
             capture_output=True,
             text=True,
             timeout=4.0,
@@ -200,6 +200,7 @@ def list_services(
                     "pid": 0,
                     "memory_mb": None,
                     "ports": [],
+                    "kind": "timer" if unit.endswith(".timer") else "service",
                 }
             )
         order = {"异常 (failed)": 0, "运行中 (active)": 1, "未运行 (inactive)": 2}
@@ -215,7 +216,8 @@ def resolve_service(target: str, scope_hint: str | None = None) -> tuple[str, st
     for entry in registry["items"]:
         if entry.get("id") == target or entry.get("unit") == target:
             return str(entry["unit"]), str(entry.get("scope", "user")), dict(entry)
-    unit = target if target.endswith(".service") else f"{target}.service"
+    unit_suffixes = (".service", ".timer", ".socket", ".path")
+    unit = target if target.endswith(unit_suffixes) else f"{target}.service"
     return unit, (scope_hint or "user"), None
 
 

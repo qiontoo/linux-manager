@@ -19,6 +19,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "forbid_nvidia_smi": True,
         "display_output": "eDP-1",
     },
+    "apps": {
+        "ignored_discover": [],
+    },
 }
 
 
@@ -478,6 +481,7 @@ def load_config() -> dict[str, Any]:
     merged: dict[str, Any] = {
         "general": {**DEFAULT_CONFIG["general"], **loaded.get("general", {})},
         "power": {**DEFAULT_CONFIG["power"], **loaded.get("power", {})},
+        "apps": {**DEFAULT_CONFIG["apps"], **loaded.get("apps", {})},
     }
     return merged
 

@@ -14,11 +14,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 from pathlib import Path
 from typing import Any
 
 from linux_mgr.core.backup import create_backup
-from linux_mgr.core.config import ensure_initialized, load_config
+from linux_mgr.core.config import ensure_initialized, load_config, save_config
 from linux_mgr.core.paths import config_root, registry_file
 from linux_mgr.core.privilege import build_privileged_command, run_privileged
 from linux_mgr.core.toml_io import dump_toml, load_toml
@@ -50,6 +51,30 @@ _ETAG_LOCK = threading.Lock()
 _ETAG_CACHE_PATH = Path.home() / ".cache" / "linux-manager" / "github_etags.json"
 _RELEASE_NOTES_LOCK = threading.Lock()
 _RELEASE_NOTES_CACHE: dict[str, dict[str, Any]] = {}
+SKIP_SHARE_DIRS = {
+    "Trash",
+    "applications",
+    "color-schemes",
+    "dolphin",
+    "fcitx5",
+    "flatpak",
+    "fonts",
+    "gvfs-metadata",
+    "icons",
+    "keyrings",
+    "konsole",
+    "kxmlgui5",
+    "mime",
+    "plasma",
+    "sounds",
+    "Steam",
+    "themes",
+    "wallpaper",
+}
+_UNIT_EXEC_RE = re.compile(r"^Exec(?:Start|StartPre|Reload)=(.+)$", re.MULTILINE)
+_UNIT_DESC_RE = re.compile(r"^Description=(.+)$", re.MULTILINE)
+_SSH_GIT_RE = re.compile(r"^git@([^:]+):(.+)$")
+_NON_REPO_HOSTS = {"localhost", "127.0.0.1", "example.com"}
 SKIP_WALK_DIRS = {
     ".cache",
     ".config",
@@ -873,6 +898,125 @@ def _inspect_deb_package(pkg: str) -> tuple[str, str]:
     return install_dir, desktop_id
 
 
+def _slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9._-]+", "-", (text or "").lower()).strip("-") or (text or "").lower()
+
+
+def _parse_repo_from_url(url: str) -> tuple[str, str]:
+    """Extract ('github', 'owner/repo') or ('gitea', 'host/owner/repo') from a URL or git remote."""
+    raw = (url or "").strip()
+    if not raw:
+        return "", ""
+    host = ""
+    path = ""
+    ssh_match = _SSH_GIT_RE.match(raw)
+    if ssh_match:
+        host = ssh_match.group(1).lower()
+        path = ssh_match.group(2)
+    else:
+        parsed = urlparse(raw)
+        if parsed.scheme not in {"http", "https", "ssh", "git"}:
+            return "", ""
+        host = (parsed.hostname or "").lower()
+        path = parsed.path
+    if not host or host in _NON_REPO_HOSTS:
+        return "", ""
+    parts = [part for part in path.strip("/").split("/") if part]
+    if len(parts) < 2:
+        return "", ""
+    owner = parts[0]
+    name = parts[1].removesuffix(".git")
+    if host == "github.com":
+        repo = f"{owner}/{name}"
+        if _valid_github_repo(repo):
+            return "github", repo
+        return "", ""
+    gitea_candidate = f"{host}/{owner}/{name}"
+    if _valid_gitea_repo(gitea_candidate) and len(parts) == 2:
+        return "gitea", gitea_candidate
+    if _valid_gitea_repo(gitea_candidate) and parts[2].lower() in {"releases", "tags", "tree", "blob"}:
+        return "gitea", gitea_candidate
+    return "", ""
+
+
+def _infer_deb_update_source(pkg: str) -> tuple[str, str]:
+    try:
+        proc = subprocess.run(
+            ["dpkg-query", "-s", pkg],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return "", ""
+    if proc.returncode != 0:
+        return "", ""
+    for line in proc.stdout.splitlines():
+        if line.lower().startswith("homepage:"):
+            homepage = line.split(":", 1)[1].strip()
+            kind, repo = _parse_repo_from_url(homepage)
+            if kind == "github":
+                return repo, ""
+            if kind == "gitea":
+                return "", repo
+    return "", ""
+
+
+def _find_git_repo_dir(path: Path) -> Path | None:
+    if not path.exists():
+        return None
+    if (path / ".git").exists():
+        return path
+    source_sub = path / "source"
+    if source_sub.is_dir() and (source_sub / ".git").exists():
+        return source_sub
+    return None
+
+
+def _infer_git_info(path: Path) -> dict[str, str]:
+    repo_dir = _find_git_repo_dir(path)
+    if not repo_dir:
+        return {}
+    info: dict[str, str] = {"repo_dir": str(repo_dir)}
+    try:
+        remote = subprocess.run(
+            ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if remote.returncode == 0 and remote.stdout.strip():
+            kind, repo = _parse_repo_from_url(remote.stdout.strip())
+            if kind == "github":
+                info["github_repo"] = repo
+            elif kind == "gitea":
+                info["gitea_repo"] = repo
+    except Exception:
+        pass
+    vcmd = f"git -C {shlex.quote(str(repo_dir))} describe --tags --always 2>/dev/null || true"
+    try:
+        ver_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "describe", "--tags", "--always"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if ver_proc.returncode == 0 and ver_proc.stdout.strip():
+            info["version"] = ver_proc.stdout.strip()
+            info["version_cmd"] = vcmd
+    except Exception:
+        pass
+    return info
+
+
+def _infer_version_from_filename(stem: str) -> str:
+    match = re.search(r"(?:^|[-_])v?(\d+(?:\.\d+)+)(?:[-_]|$)", stem or "", re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
 def _scan_local_deb_candidates() -> list[dict[str, Any]]:
     if not shutil.which("apt"):
         return []
@@ -895,6 +1039,12 @@ def _scan_local_deb_candidates() -> list[dict[str, Any]]:
         parts = line.split()
         ver = parts[1] if len(parts) > 1 else ""
         install_dir, desktop_id = _inspect_deb_package(pkg)
+        github_repo, gitea_repo = _infer_deb_update_source(pkg)
+        update_note = (
+            f"已自动识别更新源（{github_repo or gitea_repo}）"
+            if (github_repo or gitea_repo)
+            else "待配置更新源（可补充 github_repo 或内置更新说明）"
+        )
         candidates.append(
             {
                 "id": pkg,
@@ -906,9 +1056,10 @@ def _scan_local_deb_candidates() -> list[dict[str, Any]]:
                 "launch_cmd": "",
                 "version": ver,
                 "version_cmd": f"dpkg-query -W -f='${{Version}}' {pkg} 2>/dev/null || true",
-                "github_repo": "",
+                "github_repo": github_repo,
+                "gitea_repo": gitea_repo,
                 "update_cmd": "",
-                "update_note": "待配置更新源（可补充 github_repo 或内置更新说明）",
+                "update_note": update_note,
                 "description": f"本地手动安装的 .deb 包 ({ver})" if ver else "本地手动安装的 .deb 包",
             }
         )
@@ -923,7 +1074,15 @@ def _scan_opt_candidates(opt_dir: Path | None = None) -> list[dict[str, Any]]:
     for child in sorted(root.iterdir()):
         if child.name.startswith("."):
             continue
-        slug = re.sub(r"[^a-z0-9._-]+", "-", child.name.lower()).strip("-") or child.name.lower()
+        slug = _slugify(child.name)
+        git_info = _infer_git_info(child)
+        github_repo = git_info.get("github_repo", "")
+        gitea_repo = git_info.get("gitea_repo", "")
+        update_note = (
+            f"已从 Git 远端识别更新源（{github_repo or gitea_repo}）"
+            if (github_repo or gitea_repo)
+            else "手动目录（可补充启动命令与更新源）"
+        )
         candidates.append(
             {
                 "id": slug,
@@ -933,11 +1092,12 @@ def _scan_opt_candidates(opt_dir: Path | None = None) -> list[dict[str, Any]]:
                 "install_dir": str(child),
                 "desktop_id": "",
                 "launch_cmd": "",
-                "version": "",
-                "version_cmd": "",
-                "github_repo": "",
+                "version": git_info.get("version", ""),
+                "version_cmd": git_info.get("version_cmd", ""),
+                "github_repo": github_repo,
+                "gitea_repo": gitea_repo,
                 "update_cmd": "",
-                "update_note": "手动目录（可补充启动命令与更新源）",
+                "update_note": update_note,
                 "description": f"~/.local/opt 目录下的独立软件 ({child.name})",
             }
         )
@@ -962,7 +1122,8 @@ def _scan_appimage_candidates(home_dir: Path | None = None, max_depth: int = 3) 
                 continue
             fpath = current / fname
             stem = fpath.stem
-            slug = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-") or stem.lower()
+            slug = _slugify(stem)
+            ver = _infer_version_from_filename(stem)
             candidates.append(
                 {
                     "id": slug,
@@ -972,9 +1133,10 @@ def _scan_appimage_candidates(home_dir: Path | None = None, max_depth: int = 3) 
                     "install_dir": str(current),
                     "desktop_id": "",
                     "launch_cmd": str(fpath),
-                    "version": "",
+                    "version": ver,
                     "version_cmd": "",
                     "github_repo": "",
+                    "gitea_repo": "",
                     "update_cmd": "",
                     "update_note": "AppImage 便携包（可补充 github_repo）",
                     "description": f"AppImage 应用 ({fpath})",
@@ -983,16 +1145,286 @@ def _scan_appimage_candidates(home_dir: Path | None = None, max_depth: int = 3) 
     return candidates
 
 
+def _scan_fcitx5_addon_candidates(home_dir: Path | None = None) -> list[dict[str, Any]]:
+    root = home_dir or Path.home()
+    addon_dir = root / ".local" / "share" / "fcitx5" / "addon"
+    if not addon_dir.is_dir():
+        return []
+    share_root = root / ".local" / "share"
+    candidates: list[dict[str, Any]] = []
+    for conf in sorted(addon_dir.glob("*.conf")):
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read(conf, encoding="utf-8")
+        except Exception:
+            continue
+        if not parser.has_section("Addon"):
+            continue
+        addon = parser["Addon"]
+        display_name = addon.get("Name", "").strip() or conf.stem
+        comment = addon.get("Comment", "").strip()
+        library = addon.get("Library", "").strip()
+        stem_slug = _slugify(conf.stem)
+        install_dir = str(Path(library).parent) if library else str(addon_dir)
+
+        git_info: dict[str, str] = {}
+        matched_share_dir: Path | None = None
+        if share_root.is_dir():
+            for candidate_name in (conf.stem, f"{conf.stem}-ime"):
+                probe = share_root / candidate_name
+                if probe.is_dir():
+                    found = _infer_git_info(probe)
+                    if found:
+                        git_info = found
+                        matched_share_dir = probe
+                        break
+        if not git_info and library:
+            lib_parent = Path(library).parent
+            git_info = _infer_git_info(lib_parent)
+        github_repo = git_info.get("github_repo", "")
+        gitea_repo = git_info.get("gitea_repo", "")
+        repo_slug = _slugify(github_repo.split("/", 1)[1]) if github_repo else (
+            _slugify(gitea_repo.rsplit("/", 1)[1]) if gitea_repo else stem_slug
+        )
+        candidates.append(
+            {
+                "id": repo_slug,
+                "name": f"{display_name} (Fcitx5 插件)",
+                "group": "输入法与插件",
+                "source": "github" if github_repo else ("opt" if not gitea_repo else "gitea"),
+                "install_dir": str(matched_share_dir) if matched_share_dir and not library else install_dir,
+                "source_dir": git_info.get("repo_dir", ""),
+                "desktop_id": "",
+                "launch_cmd": "systemsettings kcm_fcitx5",
+                "version": git_info.get("version", ""),
+                "version_cmd": git_info.get("version_cmd", ""),
+                "github_repo": github_repo,
+                "gitea_repo": gitea_repo,
+                "update_cmd": "",
+                "update_note": (
+                    f"已从源码仓库识别更新源（{github_repo or gitea_repo}）"
+                    if (github_repo or gitea_repo)
+                    else "用户级 Fcitx5 插件（可补充 github_repo）"
+                ),
+                "description": comment or f"Fcitx5 用户级插件 ({conf.name})",
+            }
+        )
+    return candidates
+
+
+def _scan_local_share_git_candidates(share_dir: Path | None = None) -> list[dict[str, Any]]:
+    root = share_dir or (Path.home() / ".local" / "share")
+    if not root.is_dir():
+        return []
+    candidates: list[dict[str, Any]] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name in SKIP_SHARE_DIRS:
+            continue
+        git_info = _infer_git_info(child)
+        if not git_info:
+            continue
+        github_repo = git_info.get("github_repo", "")
+        gitea_repo = git_info.get("gitea_repo", "")
+        repo_slug = _slugify(github_repo.split("/", 1)[1]) if github_repo else (
+            _slugify(gitea_repo.rsplit("/", 1)[1]) if gitea_repo else _slugify(child.name)
+        )
+        candidates.append(
+            {
+                "id": repo_slug,
+                "name": child.name,
+                "group": "本地源码工具",
+                "source": "github" if github_repo else ("gitea" if gitea_repo else "opt"),
+                "install_dir": str(child),
+                "source_dir": git_info.get("repo_dir", ""),
+                "desktop_id": "",
+                "launch_cmd": "",
+                "version": git_info.get("version", ""),
+                "version_cmd": git_info.get("version_cmd", ""),
+                "github_repo": github_repo,
+                "gitea_repo": gitea_repo,
+                "update_cmd": "",
+                "update_note": (
+                    f"已从 Git 远端识别更新源（{github_repo or gitea_repo}）"
+                    if (github_repo or gitea_repo)
+                    else "本地 Git 仓库（未配置 GitHub/Gitea 远端）"
+                ),
+                "description": f"~/.local/share 下的源码安装项目 ({child.name})",
+            }
+        )
+    return candidates
+
+
+def _scan_local_bin_candidates(bin_dir: Path | None = None, home_dir: Path | None = None) -> list[dict[str, Any]]:
+    home = (home_dir or Path.home()).resolve()
+    root = bin_dir or (home / ".local" / "bin")
+    if not root.is_dir():
+        return []
+    local_roots = [home / ".local" / "opt", home / ".local" / "share"]
+    candidates: list[dict[str, Any]] = []
+    for child in sorted(root.iterdir()):
+        if child.name.startswith(".") or ".bak" in child.name or child.name == "lm":
+            continue
+        if not child.is_symlink() and not child.is_file():
+            continue
+        if not os.access(child, os.X_OK):
+            continue
+        try:
+            resolved = child.resolve()
+        except Exception:
+            continue
+        under_local = any(resolved.is_relative_to(base) for base in local_roots if base.exists())
+        if not child.is_symlink() and not under_local:
+            continue
+        git_info: dict[str, str] = {}
+        if under_local:
+            for parent in (resolved.parent, *list(resolved.parents)[:3]):
+                git_info = _infer_git_info(parent)
+                if git_info:
+                    break
+        github_repo = git_info.get("github_repo", "")
+        gitea_repo = git_info.get("gitea_repo", "")
+        if not (github_repo or gitea_repo):
+            # Only surface ~/.local/bin items without a git repo when pointing directly into ~/.local/opt.
+            if not (child.is_symlink() and (home / ".local" / "opt").exists() and resolved.is_relative_to(home / ".local" / "opt")):
+                continue
+        candidates.append(
+            {
+                "id": _slugify(child.name),
+                "name": child.name,
+                "group": "命令行工具 (bin)",
+                "source": "bin",
+                "install_dir": str(resolved.parent),
+                "source_dir": git_info.get("repo_dir", ""),
+                "desktop_id": "",
+                "launch_cmd": str(child),
+                "version": git_info.get("version", ""),
+                "version_cmd": git_info.get("version_cmd", ""),
+                "github_repo": github_repo,
+                "gitea_repo": gitea_repo,
+                "update_cmd": "",
+                "update_note": (
+                    f"已从 Git 远端识别更新源（{github_repo or gitea_repo}）"
+                    if (github_repo or gitea_repo)
+                    else "用户命令行工具（可补充更新源）"
+                ),
+                "description": f"~/.local/bin 工具 -> {resolved}",
+            }
+        )
+    return candidates
+
+
+def _load_managed_service_units() -> set[str]:
+    path = registry_file("services")
+    if not path.exists():
+        return set()
+    try:
+        data = load_toml(path)
+    except Exception:
+        return set()
+    return {str(item.get("unit", "")).strip() for item in data.get("items", []) if item.get("unit")}
+
+
+def _discover_companion_units(
+    cand: dict[str, Any],
+    user_unit_dir: Path | None = None,
+    managed_units: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    unit_dir = user_unit_dir or (Path.home() / ".config" / "systemd" / "user")
+    if not unit_dir.is_dir():
+        return []
+    managed = managed_units if managed_units is not None else _load_managed_service_units()
+    tokens: set[str] = set()
+    for key in ("install_dir", "source_dir"):
+        val = str(cand.get(key) or "").strip()
+        if val and val not in {"/usr/bin", "/usr/share"}:
+            tokens.add(val)
+            base_name = Path(val).name
+            if base_name and base_name not in {"source", "arm64", "bin", "lib", "opt"}:
+                tokens.add(base_name)
+    prefixes: set[str] = set()
+    cid = _slugify(str(cand.get("id") or ""))
+    if len(cid) >= 4:
+        prefixes.add(cid)
+        prefixes.add(cid.split("-", 1)[0])
+    for key in ("install_dir", "source_dir"):
+        val = str(cand.get(key) or "").strip()
+        if val:
+            part = Path(val).name.lower()
+            if part in {"source", "arm64", "bin"}:
+                part = Path(val).parent.name.lower()
+            head = part.split("-", 1)[0]
+            if len(head) >= 4:
+                prefixes.add(head)
+
+    matched: list[dict[str, Any]] = []
+    for unit_path in sorted(unit_dir.iterdir()):
+        if not unit_path.is_file() or not unit_path.name.endswith((".service", ".timer")):
+            continue
+        uname = unit_path.name
+        if uname in managed:
+            continue
+        try:
+            content = unit_path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        exec_lines = "\n".join(_UNIT_EXEC_RE.findall(content))
+        stem_low = unit_path.stem.lower()
+        hit = any(tok in exec_lines for tok in tokens if len(tok) >= 4) or any(
+            stem_low == pref or stem_low.startswith(f"{pref}-") or stem_low.startswith(f"{pref}_")
+            for pref in prefixes
+        )
+        if not hit:
+            continue
+        desc_match = _UNIT_DESC_RE.search(content)
+        matched.append(
+            {
+                "id": _slugify(unit_path.stem),
+                "unit": uname,
+                "scope": "user",
+                "kind": "timer" if uname.endswith(".timer") else "service",
+                "description": desc_match.group(1).strip() if desc_match else "",
+            }
+        )
+    return matched
+
+
+def get_ignored_discover_ids() -> list[str]:
+    cfg = load_config()
+    raw = cfg.get("apps", {}).get("ignored_discover", [])
+    return sorted({str(x).strip().lower() for x in raw if str(x).strip()})
+
+
+def set_discover_ignored(app_id: str, ignored: bool = True, dry_run: bool = False) -> dict[str, Any]:
+    norm = str(app_id).strip().lower()
+    if not norm:
+        raise ValueError("app_id 不能为空")
+    cfg = load_config()
+    current = {str(x).strip().lower() for x in cfg.get("apps", {}).get("ignored_discover", []) if str(x).strip()}
+    if ignored:
+        current.add(norm)
+    else:
+        current.discard(norm)
+    cfg.setdefault("apps", {})["ignored_discover"] = sorted(current)
+    saved = save_config(cfg, reason="update-ignored-discover", dry_run=dry_run)
+    return {"ok": True, "id": norm, "ignored": ignored, "ignored_discover": sorted(current), **saved}
+
+
 def discover_unmanaged_apps(
     home_dir: Path | None = None,
     opt_dir: Path | None = None,
+    share_dir: Path | None = None,
+    bin_dir: Path | None = None,
+    user_unit_dir: Path | None = None,
     include_deb: bool = True,
+    include_local_tools: bool = True,
+    include_ignored: bool = False,
 ) -> list[dict[str, Any]]:
     managed = list_apps(view="managed", include_version=False)
     managed_ids = {str(item.get("id", "")).lower() for item in managed}
     managed_dirs: set[str] = set()
     managed_cmds: set[str] = set()
     managed_pkgs: set[str] = set()
+    managed_repos: set[str] = set()
 
     registry = _load_registry()
     for raw in registry["items"]:
@@ -1007,13 +1439,28 @@ def discover_unmanaged_apps(
         match = DPKG_PKG_RE.search(vcmd)
         if match:
             managed_pkgs.add(match.group(1).lower())
+        for rkey in ("github_repo", "gitea_repo"):
+            if raw.get(rkey):
+                managed_repos.add(str(raw[rkey]).strip().lower())
+
+    effective_home = home_dir or Path.home()
+    effective_share = share_dir if share_dir is not None else (effective_home / ".local" / "share")
+    effective_bin = bin_dir if bin_dir is not None else (effective_home / ".local" / "bin")
+    effective_unit_dir = user_unit_dir if user_unit_dir is not None else (effective_home / ".config" / "systemd" / "user")
+    ignored_ids = set(get_ignored_discover_ids())
+    managed_units = _load_managed_service_units()
 
     discovered: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    seen_repos: set[str] = set()
 
     pool: list[dict[str, Any]] = []
     if include_deb:
         pool.extend(_scan_local_deb_candidates())
+    if include_local_tools:
+        pool.extend(_scan_fcitx5_addon_candidates(home_dir=effective_home))
+        pool.extend(_scan_local_share_git_candidates(share_dir=effective_share))
+        pool.extend(_scan_local_bin_candidates(bin_dir=effective_bin, home_dir=effective_home))
     pool.extend(_scan_opt_candidates(opt_dir=opt_dir))
     pool.extend(_scan_appimage_candidates(home_dir=home_dir))
 
@@ -1022,7 +1469,13 @@ def discover_unmanaged_apps(
         cid = str(cand["id"]).lower()
         if cid in managed_ids or cid in managed_pkgs or cid in seen_ids:
             continue
-        if cand["source"] == "opt" and cand.get("install_dir"):
+        is_ignored = cid in ignored_ids
+        if is_ignored and not include_ignored:
+            continue
+        repo = str(cand.get("github_repo") or cand.get("gitea_repo") or "").strip().lower()
+        if repo and (repo in managed_repos or repo in seen_repos):
+            continue
+        if cand.get("install_dir") and cand["source"] != "deb":
             try:
                 resolved_dir = str(Path(cand["install_dir"]).expanduser().resolve())
             except Exception:
@@ -1031,11 +1484,19 @@ def discover_unmanaged_apps(
                 continue
         if cand["source"] == "appimage" and cand.get("launch_cmd") in managed_cmds:
             continue
+        cand["ignored"] = is_ignored
+        cand["related_units"] = _discover_companion_units(
+            cand, user_unit_dir=effective_unit_dir, managed_units=managed_units
+        )
+        cand["ready_level"] = "ready" if repo else "local"
+        cand["readiness_label"] = "已识别更新源" if repo else "待补更新源"
         cand["icon"] = resolve_app_icon(cand, desktop_icons)
         seen_ids.add(cid)
+        if repo:
+            seen_repos.add(repo)
         discovered.append(cand)
 
-    discovered.sort(key=lambda x: (x["group"], x["name"].lower()))
+    discovered.sort(key=lambda x: (0 if x["ready_level"] == "ready" else 1, x["group"], x["name"].lower()))
     return discovered
 
 
