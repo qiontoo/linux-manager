@@ -421,6 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_reg.add_argument("--desktop-id", default="")
     p_apps_reg.add_argument("--version-cmd", default="")
     p_apps_reg.add_argument("--github-repo", default="")
+    p_apps_reg.add_argument("--gitea-repo", default="")
     p_apps_reg.add_argument("--update-cmd", default="")
     p_apps_reg.add_argument("--update-note", default="")
     p_apps_reg.add_argument("--desc", default="")
@@ -672,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
                     desktop_id=args.desktop_id,
                     version_cmd=args.version_cmd,
                     github_repo=args.github_repo,
+                    gitea_repo=args.gitea_repo,
                     update_cmd=args.update_cmd,
                     update_note=args.update_note,
                     description=args.desc,

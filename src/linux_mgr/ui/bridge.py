@@ -905,6 +905,13 @@ class ManagerBridge(QObject):
                 for m in report["managed_updates"]:
                     if m.get("has_update"):
                         can_auto = bool(m.get("can_auto_update"))
+                        gh_repo = m.get("github_repo", "")
+                        gt_repo = m.get("gitea_repo", "")
+                        repo_desc = (
+                            f"GitHub ({gh_repo}) 有新版本 {m['latest_version']}"
+                            if gh_repo
+                            else f"Gitea ({gt_repo}) 有新版本 {m['latest_version']}"
+                        )
                         unified_updates.append(
                             {
                                 "id": m["id"],
@@ -914,9 +921,10 @@ class ManagerBridge(QObject):
                                 "icon": m.get("icon", "application-x-executable"),
                                 "desktop_id": m.get("desktop_id", ""),
                                 "launch_cmd": m.get("launch_cmd", ""),
-                                "github_repo": m["github_repo"],
+                                "github_repo": gh_repo,
+                                "gitea_repo": gt_repo,
                                 "version": f"{m['current_version']} → {m['latest_version']}",
-                                "description": f"GitHub ({m['github_repo']}) 有新版本 {m['latest_version']}",
+                                "description": repo_desc,
                                 "install_dir": m.get("install_dir", ""),
                                 "update_cmd": m.get("update_cmd", ""),
                                 "update_url": m.get("update_url", ""),

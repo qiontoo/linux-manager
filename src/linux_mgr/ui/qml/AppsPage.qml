@@ -380,7 +380,7 @@ Kirigami.Page {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 page.selectedApp = appCard.rowItem
-                                if (appCard.rowItem.github_repo && !page.isBusyUpdating()) {
+                                if ((appCard.rowItem.github_repo || appCard.rowItem.gitea_repo) && !page.isBusyUpdating()) {
                                     managerBridge.loadReleaseNotes(appCard.rowItem.id)
                                 }
                             }
@@ -453,7 +453,7 @@ Kirigami.Page {
                             }
 
                             Controls.Button {
-                                visible: page.currentView === "updates" && !Boolean(appCard.rowItem.can_auto_update) && Boolean(appCard.rowItem.github_repo)
+                                visible: page.currentView === "updates" && !Boolean(appCard.rowItem.can_auto_update) && Boolean(appCard.rowItem.github_repo || appCard.rowItem.gitea_repo)
                                 text: "下载"
                                 Layout.preferredHeight: 28
                                 onClicked: {
@@ -611,6 +611,7 @@ Kirigami.Page {
                             var parts = []
                             if (page.selectedApp.install_dir) parts.push("位置: " + page.selectedApp.install_dir)
                             if (page.selectedApp.github_repo) parts.push("GitHub: " + page.selectedApp.github_repo)
+                            if (page.selectedApp.gitea_repo) parts.push("Gitea: " + page.selectedApp.gitea_repo)
                             if (page.selectedApp.update_note) parts.push(page.selectedApp.update_note)
                             return parts.join("  ·  ")
                         }
@@ -662,14 +663,14 @@ Kirigami.Page {
                             objectName: "openReleaseButton"
                             text: "官方 Release"
                             icon.name: "globe"
-                            visible: Boolean(page.selectedApp && page.selectedApp.id && page.selectedApp.github_repo)
+                            visible: Boolean(page.selectedApp && page.selectedApp.id && (page.selectedApp.github_repo || page.selectedApp.gitea_repo))
                             onClicked: managerBridge.openRelease(page.selectedApp.id)
                         }
 
                         Controls.Button {
                             text: "打开官网下载"
                             icon.name: "download"
-                            visible: Boolean(page.selectedApp && page.selectedApp.update_url && !page.selectedApp.github_repo)
+                            visible: Boolean(page.selectedApp && page.selectedApp.update_url && !page.selectedApp.github_repo && !page.selectedApp.gitea_repo)
                             onClicked: managerBridge.openUrl(page.selectedApp.update_url)
                         }
                     }

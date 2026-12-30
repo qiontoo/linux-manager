@@ -28,6 +28,10 @@ VERSION_NUM_RE = re.compile(r"\d+(?:\.\d+)+")
 URL_RE = re.compile(r"https?://[^\s）)]+")
 APT_PKG_RE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]{1,100}")
+GITEA_REPO_RE = re.compile(
+    r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)"
+    r"/([A-Za-z0-9](?:-?[A-Za-z0-9])*)/([A-Za-z0-9._-]{1,100})"
+)
 DPKG_PKG_RE = re.compile(r"dpkg-query\s+.*?\s([a-z0-9][a-z0-9+.-]+)\s*(?:2>|;|\||$)")
 _EXCLUDED_ARCH_TOKENS = (
     "arm64",
@@ -486,6 +490,7 @@ def list_apps(view: str = "managed", group: str | None = None, include_version: 
             launch_cmd = str(raw.get("launch_cmd", ""))
             source = str(raw.get("source", "opt"))
             github_repo = str(raw.get("github_repo", ""))
+            gitea_repo = str(raw.get("gitea_repo", ""))
             update_cmd = str(raw.get("update_cmd", ""))
             update_note = str(raw.get("update_note", ""))
             version = _run_short_cmd(raw.get("version_cmd")) if include_version else ""
@@ -499,6 +504,7 @@ def list_apps(view: str = "managed", group: str | None = None, include_version: 
                 "launch_cmd": launch_cmd,
                 "desktop_id": str(raw.get("desktop_id", "")),
                 "github_repo": github_repo,
+                "gitea_repo": gitea_repo,
                 "update_cmd": update_cmd,
                 "update_privileged": bool(raw.get("update_privileged", False)),
                 "update_note": update_note,
@@ -573,13 +579,46 @@ def _valid_github_repo(repo: str) -> bool:
     return len(owner) <= 39 and name not in {".", ".."} and not name.lower().endswith(".git")
 
 
+def _parse_gitea_repo(repo: str) -> tuple[str, str, str] | None:
+    if not isinstance(repo, str):
+        return None
+    m = GITEA_REPO_RE.fullmatch(repo)
+    if not m:
+        return None
+    host, owner, name = m.groups()
+    if len(host) > 253 or not any(ch.isalpha() for ch in host):
+        return None
+    if len(owner) > 39 or name in {".", ".."} or name.lower().endswith(".git"):
+        return None
+    return host, owner, name
+
+
+def _valid_gitea_repo(repo: str) -> bool:
+    return _parse_gitea_repo(repo) is not None
+
+
+def _resolve_release_source(item: dict[str, Any], target: str) -> tuple[str, str]:
+    raw_github = item.get("github_repo")
+    if raw_github is not None and raw_github != "":
+        if not _valid_github_repo(raw_github):
+            raise ValueError(f"Invalid or missing github_repo for '{target}': expected owner/repo")
+        return "github", raw_github
+    raw_gitea = item.get("gitea_repo")
+    if raw_gitea is not None and raw_gitea != "":
+        if not _valid_gitea_repo(raw_gitea):
+            raise ValueError(f"Invalid gitea_repo for '{target}': expected host/owner/repo")
+        return "gitea", raw_gitea
+    raise ValueError(f"Invalid or missing github_repo for '{target}': expected owner/repo")
+
+
 def release_url(target: str) -> str:
     for item in _load_registry()["items"]:
         if item.get("id") == target:
-            repo = item.get("github_repo", "")
-            if not _valid_github_repo(repo):
-                raise ValueError(f"Invalid or missing github_repo for '{target}': expected owner/repo")
-            return f"https://github.com/{repo}/releases/latest"
+            kind, repo = _resolve_release_source(item, target)
+            if kind == "github":
+                return f"https://github.com/{repo}/releases/latest"
+            host, owner, name = _parse_gitea_repo(repo) or ("", "", "")
+            return f"https://{host}/{owner}/{name}/releases/latest"
     raise KeyError(f"Managed app not found: {target}")
 
 
@@ -644,11 +683,30 @@ def _github_headers() -> dict[str, str]:
     return headers
 
 
+def _gitea_headers() -> dict[str, str]:
+    return {"Accept": "application/json", "User-Agent": "linux-manager/0.1"}
+
+
 def _fetch_github_latest_release(repo: str, timeout: float = 15.0) -> dict[str, Any] | None:
     if not _valid_github_repo(repo):
         return None
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(url, headers=_github_headers())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _fetch_gitea_latest_release(repo: str, timeout: float = 15.0) -> dict[str, Any] | None:
+    parsed = _parse_gitea_repo(repo)
+    if not parsed:
+        return None
+    host, owner, name = parsed
+    url = f"https://{host}/api/v1/repos/{owner}/{name}/releases/latest"
+    req = urllib.request.Request(url, headers=_gitea_headers())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
@@ -690,29 +748,37 @@ def fetch_release_notes(target: str, use_cache: bool = True) -> dict[str, Any]:
     if not app_entry:
         raise KeyError(f"Managed app not found: {target}")
 
-    repo = str(app_entry.get("github_repo") or "").strip()
-    if not _valid_github_repo(repo):
-        raise ValueError(f"Invalid or missing github_repo for '{target}'")
+    kind, repo = _resolve_release_source(app_entry, target)
+    cache_key = repo if kind == "github" else f"gitea:{repo}"
 
     if use_cache:
         with _RELEASE_NOTES_LOCK:
-            cached = _RELEASE_NOTES_CACHE.get(repo)
+            cached = _RELEASE_NOTES_CACHE.get(cache_key)
             if cached is not None:
                 return dict(cached)
 
-    release = _fetch_github_latest_release(repo)
+    if kind == "github":
+        release = _fetch_github_latest_release(repo)
+        fallback_url = f"https://github.com/{repo}/releases/latest"
+        provider_label = "GitHub"
+    else:
+        release = _fetch_gitea_latest_release(repo)
+        host, owner, name_part = _parse_gitea_repo(repo) or ("", "", "")
+        fallback_url = f"https://{host}/{owner}/{name_part}/releases/latest"
+        provider_label = "Gitea"
+
     if not release:
-        raise RuntimeError(f"无法从 GitHub ({repo}) 拉取最新发布说明")
+        raise RuntimeError(f"无法从 {provider_label} ({repo}) 拉取最新发布说明")
 
     deb_asset = None
-    if str(app_entry.get("source") or "") == "deb":
+    if kind == "github" and str(app_entry.get("source") or "") == "deb":
         deb_asset = pick_amd64_deb_asset(release.get("assets") or [])
 
     name = str(app_entry.get("name") or target)
     tag = str(release.get("tag_name") or "").strip()
     published_raw = str(release.get("published_at") or "").strip()
     date_str = published_raw[:10] if len(published_raw) >= 10 else published_raw
-    html_url = str(release.get("html_url") or f"https://github.com/{repo}/releases/latest")
+    html_url = str(release.get("html_url") or fallback_url)
     body = str(release.get("body") or "").strip()
     formatted = format_release_notes(name, repo, release, deb_asset=deb_asset)
 
@@ -727,20 +793,15 @@ def fetch_release_notes(target: str, use_cache: bool = True) -> dict[str, Any]:
         "formatted": formatted,
     }
     with _RELEASE_NOTES_LOCK:
-        _RELEASE_NOTES_CACHE[repo] = dict(result)
+        _RELEASE_NOTES_CACHE[cache_key] = dict(result)
     return result
 
 
-def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
-    if not _valid_github_repo(repo):
-        return None
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    headers = _github_headers()
-
+def _fetch_latest_tag_from_url(url: str, cache_key: str, headers: dict[str, str], timeout: float = 12.0) -> str | None:
     cached_tag: str | None = None
     with _ETAG_LOCK:
         cache = _load_etag_cache()
-        entry = cache.get(repo)
+        entry = cache.get(cache_key)
         if isinstance(entry, dict) and entry.get("etag") and entry.get("tag"):
             headers["If-None-Match"] = entry["etag"]
             cached_tag = entry["tag"]
@@ -754,7 +815,7 @@ def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
             if tag and etag:
                 with _ETAG_LOCK:
                     latest_cache = _load_etag_cache()
-                    latest_cache[repo] = {"etag": etag, "tag": tag}
+                    latest_cache[cache_key] = {"etag": etag, "tag": tag}
                     _save_etag_cache(latest_cache)
             return tag
     except urllib.error.HTTPError as exc:
@@ -763,6 +824,22 @@ def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
         return cached_tag
     except Exception:
         return cached_tag
+
+
+def _fetch_github_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
+    if not _valid_github_repo(repo):
+        return None
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    return _fetch_latest_tag_from_url(url, repo, _github_headers(), timeout=timeout)
+
+
+def _fetch_gitea_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
+    parsed = _parse_gitea_repo(repo)
+    if not parsed:
+        return None
+    host, owner, name = parsed
+    url = f"https://{host}/api/v1/repos/{owner}/{name}/releases/latest"
+    return _fetch_latest_tag_from_url(url, f"gitea:{repo}", _gitea_headers(), timeout=timeout)
 
 
 def _extract_version_tuple(text: str) -> tuple[int, ...] | None:
@@ -1015,11 +1092,10 @@ def check_updates(
 
     if source in ("all", "managed"):
         managed_items = list_apps(view="managed", include_version=True)
-        github_items: list[dict[str, Any]] = []
+        remote_items: list[dict[str, Any]] = []
         for item in managed_items:
-            repo = item.get("github_repo", "")
-            if repo:
-                github_items.append(item)
+            if item.get("github_repo") or item.get("gitea_repo"):
+                remote_items.append(item)
             elif item.get("update_note"):
                 report["managed_manual"].append(
                     {
@@ -1031,8 +1107,12 @@ def check_updates(
                 )
 
         def _check_one(item: dict[str, Any]) -> dict[str, Any]:
-            repo = item["github_repo"]
-            latest = _fetch_github_latest_tag(repo)
+            github_repo = item.get("github_repo", "")
+            gitea_repo = item.get("gitea_repo", "")
+            if github_repo:
+                latest = _fetch_github_latest_tag(github_repo)
+            else:
+                latest = _fetch_gitea_latest_tag(gitea_repo)
             cur = item.get("version", "")
             cur_v = _extract_version_tuple(cur)
             lat_v = _extract_version_tuple(latest or "")
@@ -1045,7 +1125,8 @@ def check_updates(
                 "desktop_id": item.get("desktop_id", ""),
                 "install_dir": item.get("install_dir", ""),
                 "launch_cmd": item.get("launch_cmd", ""),
-                "github_repo": repo,
+                "github_repo": github_repo,
+                "gitea_repo": gitea_repo,
                 "current_version": cur or "未知",
                 "latest_version": latest or "查询失败",
                 "has_update": has_update,
@@ -1054,10 +1135,10 @@ def check_updates(
                 "can_auto_update": bool(item.get("can_auto_update")),
             }
 
-        if github_items:
-            max_workers = min(4, len(github_items))
+        if remote_items:
+            max_workers = min(4, len(remote_items))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                report["managed_updates"] = list(pool.map(_check_one, github_items))
+                report["managed_updates"] = list(pool.map(_check_one, remote_items))
 
     report["summary"] = {
         "apt_count": len(report["apt_upgradable"]),
@@ -1367,6 +1448,7 @@ def register_app(
     desktop_id: str = "",
     version_cmd: str = "",
     github_repo: str = "",
+    gitea_repo: str = "",
     update_cmd: str = "",
     update_note: str = "",
     description: str = "",
@@ -1391,6 +1473,8 @@ def register_app(
         entry["version_cmd"] = version_cmd
     if github_repo:
         entry["github_repo"] = github_repo
+    if gitea_repo:
+        entry["gitea_repo"] = gitea_repo
     if update_cmd:
         entry["update_cmd"] = update_cmd
     if update_note:

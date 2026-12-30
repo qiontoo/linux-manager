@@ -47,3 +47,51 @@ class TestReleases(unittest.TestCase):
             with self.subTest(repo=repo), self.assertRaises(ValueError):
                 self.app["github_repo"] = repo
                 service.release_url("demo")
+
+    def test_gitea_release_url_and_validation(self) -> None:
+        self.app.pop("github_repo", None)
+        self.app["gitea_repo"] = "git.gtahub.st/watoomz/Sabre"
+        self.assertEqual(
+            service.release_url("demo"),
+            "https://git.gtahub.st/watoomz/Sabre/releases/latest",
+        )
+        for bad in (
+            "https://git.gtahub.st/watoomz/Sabre",
+            "localhost/watoomz/Sabre",
+            "127.0.0.1/watoomz/Sabre",
+            "git.gtahub.st/watoomz/Sabre.git",
+            "git.gtahub.st/watoomz/..",
+            "git.gtahub.st/watoomz/Sabre?x=1",
+            "GIT.GTAHUB.ST/watoomz/Sabre",
+            "owner/repo",
+        ):
+            with self.subTest(gitea_repo=bad), self.assertRaises(ValueError):
+                self.app["gitea_repo"] = bad
+                service.release_url("demo")
+
+    def test_gitea_release_notes_and_check_updates(self) -> None:
+        self.app.pop("github_repo", None)
+        self.app["gitea_repo"] = "git.gtahub.st/watoomz/Sabre"
+        self.app["source"] = "appimage"
+        sample_rel = {
+            "tag_name": "v0.2.8",
+            "published_at": "2026-12-30T08:00:00Z",
+            "html_url": "https://git.gtahub.st/watoomz/Sabre/releases/tag/v0.2.8",
+            "body": "VRAM improvements",
+            "assets": [],
+        }
+        with patch.object(service, "_fetch_gitea_latest_release", return_value=sample_rel) as fetch_rel:
+            notes = service.fetch_release_notes("demo", use_cache=False)
+        fetch_rel.assert_called_once_with("git.gtahub.st/watoomz/Sabre")
+        self.assertEqual(notes["tag"], "v0.2.8")
+        self.assertIn("VRAM improvements", notes["formatted"])
+
+        with patch.object(service, "_fetch_gitea_latest_tag", return_value="v0.2.8") as fetch_tag, \
+                patch.object(service, "_run_short_cmd", return_value="Sabre launcher 0.2.7.1"):
+            report = service.check_updates(source="managed")
+        fetch_tag.assert_called_once_with("git.gtahub.st/watoomz/Sabre")
+        self.assertEqual(len(report["managed_updates"]), 1)
+        m = report["managed_updates"][0]
+        self.assertEqual(m["gitea_repo"], "git.gtahub.st/watoomz/Sabre")
+        self.assertTrue(m["has_update"])
+        self.assertNotIn("Authorization", service._gitea_headers())
