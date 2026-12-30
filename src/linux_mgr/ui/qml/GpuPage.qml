@@ -114,6 +114,7 @@ K.ScrollablePage {
                     wrapMode: Text.Wrap
                     opacity: 0.75
                     text: "桌面启动策略 · " + page.label(page.policy.plasma) + "      独显供电 · " + ((page.snap.dgpu || {}).power_state || "未知")
+                        + (page.snap.dgpu?.usage_percent != null ? "      独显占用 · " + page.snap.dgpu.usage_percent + "%" : "")
                 }
             }
         }

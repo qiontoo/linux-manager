@@ -76,7 +76,9 @@ def _format_power_text(snap: dict[str, Any]) -> str:
     bat_str = f"{supply.get('battery_capacity', '?')}% ({supply.get('battery_status', '?')})"
     boost_val = snap.get("cpu_boost")
     boost_str = "开启" if boost_val is True else ("关闭" if boost_val is False else "未知")
-    dgpu_tag = f"{dgpu['power_state']} ({'休眠省电' if dgpu['sleeping'] else '已唤醒'})"
+    usage = dgpu.get("usage_percent")
+    activity = "休眠省电" if dgpu["sleeping"] else (f"占用 {usage}%" if usage is not None else "占用未知")
+    dgpu_tag = f"{dgpu['power_state']} ({activity})"
 
     cpu_usage = f"{cpu['usage_percent']}%" if cpu.get("usage_percent") is not None else "?"
     load_str = (

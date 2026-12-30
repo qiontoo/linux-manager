@@ -71,7 +71,8 @@ Kirigami.ScrollablePage {
     signal openGpu()
     readonly property var gpuApps: snap.dgpu_apps || dgpuProcs
     readonly property var rows: procTab === "gpu" ? gpuApps : (procTab === "cpu" ? procs.by_cpu : procs.by_memory) || []
-    readonly property string gpuState: dgpu.sleeping ? "休眠" : dgpu.power_state === "D0" ? "已通电" : "状态未知"
+    readonly property bool gpuSample: !dgpu.sleeping && dgpu.usage_percent != null
+    readonly property string gpuState: dgpu.sleeping ? "休眠" : gpuSample ? pct(dgpu.usage_percent) : "—"
     readonly property string outputName: ({direct: "独显直连", hybrid: "混合输出", integrated_only: "仅核显"})[rm.gpu_mode_code] || "显卡模式"
     function temp(key, value) {
         const t = value ?? (sensors.temperatures || []).find(item => item.id === key)?.temp_c
@@ -120,18 +121,23 @@ Kirigami.ScrollablePage {
             }
             RowLayout {
                 Layout.fillWidth: true
-                Controls.Label { text: meter.reading; font.pixelSize: meter.discrete ? 19 : 26; font.weight: Font.DemiBold }
+                Controls.Label { text: meter.reading; font.pixelSize: meter.discrete && !page.gpuSample ? 19 : 26; font.weight: Font.DemiBold }
                 Sparkline {
-                    visible: !meter.discrete
+                    visible: !meter.discrete || page.gpuSample
                     Layout.minimumWidth: 0
                     Layout.fillWidth: true
                     Layout.preferredHeight: 32
                     values: meter.samples
                     lineColor: meter.accent
                 }
-                Item { Layout.fillWidth: true; visible: meter.discrete }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Detail { text: meter.detail; Layout.fillWidth: true }
                 Controls.ToolButton {
-                    visible: meter.discrete
+                    visible: meter.discrete && !page.dgpu.sleeping
+                    implicitHeight: 20
+                    padding: 0
                     text: (page.dgpuProcs.length || 0) + " 进程"
                     Accessible.name: "查看使用独显的进程"
                     onClicked: page.procTab = "gpu"
@@ -139,7 +145,6 @@ Kirigami.ScrollablePage {
                     Controls.ToolTip.text: "持有独显设备句柄的进程数，不代表渲染负载"
                 }
             }
-            Detail { text: meter.detail; Layout.fillWidth: true }
         }
     }
 
@@ -236,7 +241,8 @@ Kirigami.ScrollablePage {
                 discrete: true
                 thermal: dgpu.sleeping ? "—" : page.temp("dgpu_ec", sensors.uniwill_gpu_temp_c)
                 reading: page.gpuState
-                detail: dgpu.sleeping ? "休眠中，暂停采样" : "利用率不可用  ·  " + (dgpu.power_state || "—")
+                samples: history.dgpu || []
+                detail: dgpu.sleeping ? "休眠中，暂停采样" : page.gpuSample ? page.outputName : "占用未知"
             }
         }
         Flow {

@@ -219,6 +219,14 @@ class TestPowerGui(unittest.TestCase):
                 self.assertEqual(len(view.errors()), 0, [error.toString() for error in view.errors()])
                 root = view.rootObject()
                 self.assertEqual(root.property("gpuState"), "休眠")
+                sleeping = sample["dgpu"]
+                for usage in (0, 42):
+                    sample["dgpu"] = {"power_state": "D0", "sleeping": False, "usage_percent": usage}
+                    bridge.powerChanged.emit()
+                    self.assertEqual(root.property("gpuState"), f"{usage}%")
+                sample["dgpu"] = sleeping
+                bridge.powerChanged.emit()
+                self.assertFalse(root.property("gpuSample"))
                 button = root.findChild(QObject, "windowsButton")
                 self.assertTrue(button.property("visible"))
                 button.click()

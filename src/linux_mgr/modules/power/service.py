@@ -7,7 +7,7 @@ import subprocess
 from typing import Any
 
 from linux_mgr.core.config import load_config
-from linux_mgr.modules.power import gpu, tuning
+from linux_mgr.modules.power import dgpu, gpu, tuning
 from linux_mgr.core.privilege import run_privileged
 from linux_mgr.modules.power.rmechrevo import get_full_status, set_battery_limit, set_mode
 from linux_mgr.modules.power.top_apps import group_gpu_clients
@@ -46,7 +46,10 @@ def get_power_snapshot(include_display: bool = True) -> dict[str, Any]:
     disks = read_disk_metrics()
     supply = read_ac_battery()
     dgpu_state = read_dgpu_power_state(dgpu_addr)
-    clients = [] if dgpu_state.lower() == "d3cold" else read_dgpu_processes()
+    sleeping = dgpu_state.lower() in ("d3cold", "d3hot")
+    usage = dgpu.read_usage(dgpu_addr, dgpu_state, rmechrevo.get("gpu_mode_code"),
+                            bool(rmechrevo.get("dgpu_power_unknown")))
+    clients = [] if sleeping else read_dgpu_processes()
     cpu_boost = read_cpu_boost()
     backlight_pct = read_backlight_percent()
     profile = read_power_profile()
@@ -74,7 +77,8 @@ def get_power_snapshot(include_display: bool = True) -> dict[str, Any]:
         "dgpu": {
             "pci_address": dgpu_addr,
             "power_state": dgpu_state,
-            "sleeping": dgpu_state.lower() == "d3cold",
+            "sleeping": sleeping,
+            "usage_percent": usage,
         },
         "cpu_boost": cpu_boost,
         "power_profile": profile,
