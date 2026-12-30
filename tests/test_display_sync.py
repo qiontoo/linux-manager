@@ -33,13 +33,38 @@ class TestDisplaySyncHelpers(unittest.TestCase):
         ):
             self.assertEqual(ds.detect_internal_output("/usr/bin/kscreen-doctor"), "eDP-2")
 
-    def test_set_refresh_uses_one_atomic_kscreen_call_for_edp2(self) -> None:
+    def test_detect_output_driver_reads_connected_card_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            drivers = root / "drivers"
+            (drivers / "amdgpu").mkdir(parents=True)
+            (drivers / "nvidia").mkdir(parents=True)
+
+            (root / "card1" / "device").mkdir(parents=True)
+            (root / "card1" / "device" / "driver").symlink_to(drivers / "amdgpu")
+            c1 = root / "card1-eDP-1"
+            c1.mkdir()
+            (c1 / "status").write_text("disconnected\n", encoding="utf-8")
+            (c1 / "enabled").write_text("disabled\n", encoding="utf-8")
+
+            (root / "card2" / "device").mkdir(parents=True)
+            (root / "card2" / "device" / "driver").symlink_to(drivers / "nvidia")
+            c2 = root / "card2-eDP-2"
+            c2.mkdir()
+            (c2 / "status").write_text("connected\n", encoding="utf-8")
+            (c2 / "enabled").write_text("enabled\n", encoding="utf-8")
+
+            self.assertEqual(ds.detect_output_driver("eDP-2", drm_root=root), "nvidia")
+            self.assertEqual(ds.detect_output_driver("eDP-1", drm_root=root), "amdgpu")
+            self.assertIsNone(ds.detect_output_driver("eDP-9", drm_root=root))
+
+    def test_set_refresh_uses_one_atomic_kscreen_call_for_amdgpu(self) -> None:
         query = FakeProcess(
             stdout=json.dumps(
                 {
                     "outputs": [
-                        {"name": "eDP-1", "connected": False, "enabled": False},
-                        {"name": "eDP-2", "connected": True, "enabled": True},
+                        {"name": "eDP-1", "connected": True, "enabled": True},
+                        {"name": "eDP-2", "connected": False, "enabled": False},
                     ]
                 }
             )
@@ -53,23 +78,52 @@ class TestDisplaySyncHelpers(unittest.TestCase):
 
         with (
             patch.object(ds.shutil, "which", return_value="/usr/bin/kscreen-doctor"),
+            patch.object(ds, "detect_output_driver", return_value="amdgpu"),
             patch.object(ds.subprocess, "run", side_effect=fake_run),
         ):
             output = ds.set_refresh(ds.MODE_60, False, logger=lambda *_: None)
 
-        self.assertEqual(output, "eDP-2")
+        self.assertEqual(output, "eDP-1")
         self.assertEqual(len(calls), 2)
         self.assertEqual(
             calls[1],
             [
                 "/usr/bin/kscreen-doctor",
-                "output.eDP-2.mode.2560x1600@60",
-                "output.eDP-2.hdr.disable",
-                "output.eDP-2.wcg.disable",
+                "output.eDP-1.mode.2560x1600@60",
+                "output.eDP-1.hdr.disable",
+                "output.eDP-1.wcg.disable",
             ],
         )
 
-    def test_set_refresh_240_enables_hdr_and_wcg(self) -> None:
+    def test_set_refresh_240_enables_hdr_and_wcg_on_amdgpu(self) -> None:
+        query = FakeProcess(
+            stdout=json.dumps(
+                {"outputs": [{"name": "eDP-1", "connected": True, "enabled": True}]}
+            )
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return query if args[-1] == "-j" else FakeProcess()
+
+        with (
+            patch.object(ds.shutil, "which", return_value="/usr/bin/kscreen-doctor"),
+            patch.object(ds, "detect_output_driver", return_value="amdgpu"),
+            patch.object(ds.subprocess, "run", side_effect=fake_run),
+        ):
+            ds.set_refresh(ds.MODE_240, True, logger=lambda *_: None)
+
+        self.assertEqual(
+            calls[1][1:],
+            [
+                "output.eDP-1.mode.2560x1600@240",
+                "output.eDP-1.hdr.enable",
+                "output.eDP-1.wcg.enable",
+            ],
+        )
+
+    def test_set_refresh_skips_hdr_and_wcg_on_nvidia(self) -> None:
         query = FakeProcess(
             stdout=json.dumps(
                 {"outputs": [{"name": "eDP-2", "connected": True, "enabled": True}]}
@@ -83,18 +137,43 @@ class TestDisplaySyncHelpers(unittest.TestCase):
 
         with (
             patch.object(ds.shutil, "which", return_value="/usr/bin/kscreen-doctor"),
+            patch.object(ds, "detect_output_driver", return_value="nvidia"),
             patch.object(ds.subprocess, "run", side_effect=fake_run),
         ):
-            ds.set_refresh(ds.MODE_240, True, logger=lambda *_: None)
+            out240 = ds.set_refresh(ds.MODE_240, True, logger=lambda *_: None)
+            out60 = ds.set_refresh(ds.MODE_60, False, logger=lambda *_: None)
 
-        self.assertEqual(
-            calls[1][1:],
-            [
-                "output.eDP-2.mode.2560x1600@240",
-                "output.eDP-2.hdr.enable",
-                "output.eDP-2.wcg.enable",
-            ],
+        self.assertEqual(out240, "eDP-2")
+        self.assertEqual(out60, "eDP-2")
+        self.assertEqual(calls[1], ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@240"])
+        self.assertEqual(calls[3], ["/usr/bin/kscreen-doctor", "output.eDP-2.mode.2560x1600@60"])
+
+    def test_set_refresh_falls_back_to_mode_only_when_hdr_call_fails(self) -> None:
+        query = FakeProcess(
+            stdout=json.dumps(
+                {"outputs": [{"name": "eDP-1", "connected": True, "enabled": True}]}
+            )
         )
+        calls: list[list[str]] = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            if args[-1] == "-j":
+                return query
+            if len(args) > 2:
+                return FakeProcess(returncode=1, stderr="atomic test failed")
+            return FakeProcess(returncode=0)
+
+        with (
+            patch.object(ds.shutil, "which", return_value="/usr/bin/kscreen-doctor"),
+            patch.object(ds, "detect_output_driver", return_value="amdgpu"),
+            patch.object(ds.subprocess, "run", side_effect=fake_run),
+        ):
+            output = ds.set_refresh(ds.MODE_240, True, logger=lambda *_: None)
+
+        self.assertEqual(output, "eDP-1")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2], ["/usr/bin/kscreen-doctor", "output.eDP-1.mode.2560x1600@240"])
 
     def test_read_mains_online_scans_mains_type_not_fixed_name(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -182,6 +261,7 @@ class TestDisplaySyncHelpers(unittest.TestCase):
         logs: list[tuple[int, str]] = []
         with (
             patch.object(ds.shutil, "which", return_value="/usr/bin/kscreen-doctor"),
+            patch.object(ds, "detect_output_driver", return_value="amdgpu"),
             patch.object(ds.subprocess, "run", side_effect=fake_run),
         ):
             self.assertIsNone(

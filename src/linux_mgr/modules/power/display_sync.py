@@ -16,6 +16,8 @@ from typing import Any, Callable
 
 SOCK_PATH = "/run/rmechrevo/daemon.sock"
 POWER_SUPPLY_ROOT = Path("/sys/class/power_supply")
+DRM_ROOT = Path("/sys/class/drm")
+NVIDIA_DRIVERS = frozenset({"nvidia", "nvidia-drm"})
 BUS_DEST = "org.kde.Solid.PowerManagement"
 BUS_PATH = "/org/kde/Solid/PowerManagement/Actions/BrightnessControl"
 BUS_IFACE = "org.kde.Solid.PowerManagement.Actions.BrightnessControl"
@@ -62,10 +64,51 @@ def detect_internal_output(kscreen: str) -> str | None:
     return fallback
 
 
+def detect_output_driver(output_name: str, drm_root: Path = DRM_ROOT) -> str | None:
+    """Return the kernel DRM driver name (e.g. 'nvidia', 'amdgpu') for an output."""
+    if not output_name:
+        return None
+    try:
+        candidates = sorted(drm_root.glob(f"card*-{output_name}"))
+    except OSError:
+        return None
+    chosen: Path | None = None
+    fallback: Path | None = None
+    for entry in candidates:
+        try:
+            status = (entry / "status").read_text(encoding="utf-8").strip()
+        except OSError:
+            status = ""
+        try:
+            enabled = (entry / "enabled").read_text(encoding="utf-8").strip()
+        except OSError:
+            enabled = ""
+        if status == "connected" and enabled == "enabled":
+            chosen = entry
+            break
+        if status == "connected" and fallback is None:
+            fallback = entry
+        elif fallback is None:
+            fallback = entry
+    target = chosen or fallback
+    if target is None:
+        return None
+    card_name = target.name.split("-", 1)[0]
+    driver_link = drm_root / card_name / "device" / "driver"
+    try:
+        if not driver_link.exists():
+            return None
+        return driver_link.resolve().name.lower()
+    except OSError:
+        return None
+
+
 def set_refresh(
     mode_str: str,
     hdr_enabled: bool,
     logger: Logger = _log,
+    *,
+    drm_root: Path = DRM_ROOT,
 ) -> str | None:
     kscreen = shutil.which("kscreen-doctor")
     if not kscreen:
@@ -75,15 +118,25 @@ def set_refresh(
     if not output_name:
         logger(syslog.LOG_WARNING, f"no connected eDP output for {mode_str}")
         return None
+    driver = detect_output_driver(output_name, drm_root=drm_root)
     hdr_state = "enable" if hdr_enabled else "disable"
+    mode_arg = f"output.{output_name}.mode.{mode_str}"
+    if driver in NVIDIA_DRIVERS:
+        cmd = [kscreen, mode_arg]
+        logger(
+            syslog.LOG_INFO,
+            f"skipping hdr/wcg on {driver} output {output_name} for {mode_str}",
+        )
+    else:
+        cmd = [
+            kscreen,
+            mode_arg,
+            f"output.{output_name}.hdr.{hdr_state}",
+            f"output.{output_name}.wcg.{hdr_state}",
+        ]
     try:
         proc = subprocess.run(
-            [
-                kscreen,
-                f"output.{output_name}.mode.{mode_str}",
-                f"output.{output_name}.hdr.{hdr_state}",
-                f"output.{output_name}.wcg.{hdr_state}",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=5,
@@ -95,6 +148,29 @@ def set_refresh(
         )
         return None
     if proc.returncode != 0:
+        if len(cmd) > 2:
+            detail = (proc.stderr or proc.stdout).strip()
+            logger(
+                syslog.LOG_WARNING,
+                f"display {output_name} {mode_str} hdr={hdr_state} failed "
+                f"({proc.returncode}): {detail}; retrying mode only",
+            )
+            try:
+                fallback_proc = subprocess.run(
+                    [kscreen, mode_arg],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except Exception as exc:
+                logger(
+                    syslog.LOG_WARNING,
+                    f"display {output_name} {mode_str} mode-only retry failed: {exc}",
+                )
+                return None
+            if fallback_proc.returncode == 0:
+                return output_name
+            proc = fallback_proc
         detail = (proc.stderr or proc.stdout).strip()
         logger(
             syslog.LOG_WARNING,
