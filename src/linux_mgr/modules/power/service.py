@@ -31,6 +31,46 @@ from linux_mgr.modules.power.sensors import (
 )
 
 
+def _as_watts(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def summarize_power(
+    apu_w: Any,
+    dgpu_w: Any,
+    battery_w: Any,
+    ac_online: bool | None,
+) -> dict[str, Any]:
+    apu = _as_watts(apu_w)
+    discrete = _as_watts(dgpu_w)
+    battery = _as_watts(battery_w)
+    total: float | None = None
+    source = "battery" if ac_online is False else "ac"
+    if ac_online is False:
+        # On battery the pack discharge is the whole-machine draw.
+        if battery is not None and battery != 0:
+            total = round(abs(battery), 1)
+        else:
+            parts = [w for w in (apu, discrete) if w is not None]
+            total = round(sum(parts), 1) if parts else None
+    else:
+        parts = [w for w in (apu, discrete) if w is not None]
+        if parts:
+            total = sum(parts)
+            if battery is not None and battery > 0:
+                total += battery
+            total = round(total, 1)
+    return {
+        "apu_w": round(apu, 1) if apu is not None else None,
+        "dgpu_w": round(discrete, 1) if discrete is not None else None,
+        "battery_w": round(battery, 1) if battery is not None else None,
+        "total_w": total,
+        "source": source,
+    }
+
+
 def get_power_snapshot(include_display: bool = True) -> dict[str, Any]:
     cfg = load_config()
     power_cfg = cfg["power"]
@@ -47,8 +87,17 @@ def get_power_snapshot(include_display: bool = True) -> dict[str, Any]:
     supply = read_ac_battery()
     dgpu_state = read_dgpu_power_state(dgpu_addr)
     sleeping = dgpu_state.lower() in ("d3cold", "d3hot")
-    usage = dgpu.read_usage(dgpu_addr, dgpu_state, rmechrevo.get("gpu_mode_code"),
-                            bool(rmechrevo.get("dgpu_power_unknown")))
+    dgpu_metrics = dgpu.read_metrics(dgpu_addr, dgpu_state, rmechrevo.get("gpu_mode_code"),
+                                     bool(rmechrevo.get("dgpu_power_unknown")))
+    usage = dgpu_metrics.get("usage_percent")
+    dgpu_power_w = dgpu_metrics.get("power_w")
+    battery_info = rmechrevo.get("battery_info") if isinstance(rmechrevo.get("battery_info"), dict) else {}
+    power = summarize_power(
+        hwmon.get("apu_ppt_w"),
+        dgpu_power_w,
+        battery_info.get("power_w"),
+        supply.get("ac_online"),
+    )
     clients = [] if sleeping else read_dgpu_processes()
     cpu_boost = read_cpu_boost()
     backlight_pct = read_backlight_percent()
@@ -74,11 +123,13 @@ def get_power_snapshot(include_display: bool = True) -> dict[str, Any]:
         "dgpu_apps": group_gpu_clients(clients),
         "windows_boot": find_windows_boot_entry(),
         "supply": supply,
+        "power": power,
         "dgpu": {
             "pci_address": dgpu_addr,
             "power_state": dgpu_state,
             "sleeping": sleeping,
             "usage_percent": usage,
+            "power_w": dgpu_power_w,
         },
         "cpu_boost": cpu_boost,
         "power_profile": profile,

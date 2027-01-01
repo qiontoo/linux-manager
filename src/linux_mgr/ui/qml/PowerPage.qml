@@ -26,6 +26,8 @@ Kirigami.ScrollablePage {
     property var disks: snap.disks || []
     property var supply: snap.supply || ({})
     property var dgpu: snap.dgpu || ({})
+    property var power: snap.power || ({})
+    property var powerHistory: history.power || []
     property var disp: snap.display || ({})
     property var procs: snap.processes || ({ by_memory: [], by_cpu: [] })
     property var dgpuProcs: snap.dgpu_processes || []
@@ -80,6 +82,24 @@ Kirigami.ScrollablePage {
     }
     function pct(value) { return value == null ? "—" : Math.round(value) + "%" }
     function rss(mb) { return mb >= 1024 ? (mb / 1024).toFixed(2) + " GiB" : Math.round(mb) + " MiB" }
+    function watts(value) { return value == null ? "—" : Number(value).toFixed(1) }
+    readonly property string totalPowerText: power.total_w == null ? "—" : Number(power.total_w).toFixed(1)
+    readonly property string powerSourceText: power.source === "battery" ? "电池放电实测" : "整机估算 · APU + 独显"
+    readonly property real powerChartMax: {
+        var peak = 0
+        var list = powerHistory || []
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] > peak) {
+                peak = list[i]
+            }
+        }
+        if (power.total_w != null && power.total_w > peak) {
+            peak = power.total_w
+        }
+        return Math.max(60, Math.ceil(peak / 20) * 20)
+    }
+    readonly property real apuShare: (power.total_w && power.total_w > 0 && power.apu_w != null) ? Math.max(0, Math.min(1, power.apu_w / power.total_w)) : 0
+    readonly property real dgpuShare: (power.total_w && power.total_w > 0 && power.dgpu_w != null) ? Math.max(0, Math.min(1 - apuShare, power.dgpu_w / power.total_w)) : 0
 
     component Detail: Controls.Label {
         opacity: 0.75
@@ -87,6 +107,16 @@ Kirigami.ScrollablePage {
         textFormat: Text.PlainText
         elide: Text.ElideRight
         Layout.minimumWidth: 0
+    }
+    component PowerChip: RowLayout {
+        id: chip
+        required property string dotColor
+        required property string name
+        required property string value
+        spacing: 6
+        Rectangle { width: 8; height: 8; radius: 4; color: chip.dotColor }
+        Controls.Label { text: chip.name; opacity: 0.66; font.pixelSize: 12 }
+        Controls.Label { text: chip.value; font.pixelSize: 12; font.weight: Font.DemiBold }
     }
     component Meter: Kirigami.AbstractCard {
         id: meter
@@ -209,6 +239,95 @@ Kirigami.ScrollablePage {
                 }
             }
         }
+        Kirigami.AbstractCard {
+            id: powerCard
+            objectName: "powerCard"
+            Layout.fillWidth: true
+            contentItem: ColumnLayout {
+                spacing: 10
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Rectangle {
+                        implicitWidth: 28; implicitHeight: 28; radius: 8
+                        color: Qt.alpha("#e0a030", 0.14)
+                        Kirigami.Icon {
+                            anchors.centerIn: parent
+                            source: "flash"; fallback: "battery-charging"
+                            implicitWidth: 18; implicitHeight: 18
+                            isMask: true; color: "#e0a030"
+                        }
+                    }
+                    Controls.Label { text: "功耗"; font.bold: true }
+                    Item { Layout.fillWidth: true }
+                    Controls.Label { text: page.powerSourceText; opacity: 0.62; font.pixelSize: 12 }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 20
+                    ColumnLayout {
+                        spacing: 0
+                        RowLayout {
+                            spacing: 4
+                            Controls.Label {
+                                objectName: "totalPowerValue"
+                                text: page.totalPowerText
+                                font.pixelSize: 34
+                                font.weight: Font.DemiBold
+                                color: "#e0a030"
+                            }
+                            Controls.Label {
+                                text: "W"
+                                font.pixelSize: 13
+                                opacity: 0.62
+                                Layout.alignment: Qt.AlignBottom
+                                Layout.bottomMargin: 7
+                            }
+                        }
+                        Controls.Label { text: "总功耗"; opacity: 0.62; font.pixelSize: 12 }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: 7
+                        Sparkline {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 34
+                            values: page.powerHistory
+                            maxValue: page.powerChartMax
+                            lineColor: "#e0a030"
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 8
+                            radius: 4
+                            clip: true
+                            color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.10)
+                            Row {
+                                anchors.fill: parent
+                                Rectangle {
+                                    height: parent.height
+                                    width: parent.width * page.apuShare
+                                    color: "#368ee8"
+                                }
+                                Rectangle {
+                                    height: parent.height
+                                    width: parent.width * page.dgpuShare
+                                    color: "#d98d32"
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 14
+                            PowerChip { dotColor: "#368ee8"; name: "APU"; value: page.watts(page.power.apu_w) + " W" }
+                            PowerChip { dotColor: "#d98d32"; name: "独显"; value: page.dgpu.sleeping ? "休眠" : page.watts(page.power.dgpu_w) + " W" }
+                            PowerChip { dotColor: "#15aa95"; name: "电池"; value: page.watts(page.power.battery_w) + " W" }
+                        }
+                    }
+                }
+            }
+        }
         GridLayout {
             Layout.fillWidth: true
             columns: page.width >= 820 ? 4 : (page.width >= 410 ? 2 : 1)
@@ -242,7 +361,7 @@ Kirigami.ScrollablePage {
                 thermal: dgpu.sleeping ? "—" : page.temp("dgpu_ec", sensors.uniwill_gpu_temp_c)
                 reading: page.gpuState
                 samples: history.dgpu || []
-                detail: dgpu.sleeping ? "休眠中，暂停采样" : page.gpuSample ? page.outputName : "占用未知"
+                detail: dgpu.sleeping ? "休眠中，暂停采样" : ((dgpu.power_w != null ? Number(dgpu.power_w).toFixed(1) + " W  ·  " : "") + (page.gpuSample ? page.outputName : "占用未知"))
             }
         }
         Flow {

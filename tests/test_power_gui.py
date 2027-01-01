@@ -176,6 +176,7 @@ class TestPowerGui(unittest.TestCase):
                 },
             ],
             "supply": {"ac_online": False, "battery_status": "Discharging", "battery_capacity": 63},
+            "power": {"apu_w": 24.5, "dgpu_w": 18.0, "battery_w": 52.3, "total_w": 52.3, "source": "battery"},
             "dgpu": {"pci_address": "0000:01:00.0", "power_state": "D3cold", "sleeping": True},
             "cpu_boost": False,
             "power_profile": "power-saver",
@@ -197,13 +198,18 @@ class TestPowerGui(unittest.TestCase):
             "memory": [21, 21.3, 21.5, 21.8, 22.0, 21.9, 22.1, 22.3, 22.2, 22.2],
             "igpu": [15, 28, 35, 22, 48, 60, 52, 39, 44, 42],
             "temp": [46, 47, 49, 48, 50, 53, 55, 54, 53, 52.3],
+            "power": [41.2, 43.8, 45.1, 44.0, 47.6, 50.2, 49.4, 51.8, 52.0, 52.3],
         }
         bridge = _StubManagerBridge(sample, history)
         page = Path(__file__).resolve().parents[1] / "src/linux_mgr/ui/qml/PowerPage.qml"
 
         with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software"):
             app = QGuiApplication.instance() or QGuiApplication([])
+            sleeping = sample["dgpu"]
+            battery_power = dict(sample["power"])
             for width, height in ((1080, 700), (420, 380)):
+                sample["dgpu"] = sleeping
+                sample["power"] = dict(battery_power)
                 view = QQuickView()
                 view.rootContext().setContextProperty("managerBridge", bridge)
                 view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
@@ -219,12 +225,19 @@ class TestPowerGui(unittest.TestCase):
                 self.assertEqual(len(view.errors()), 0, [error.toString() for error in view.errors()])
                 root = view.rootObject()
                 self.assertEqual(root.property("gpuState"), "休眠")
-                sleeping = sample["dgpu"]
+                self.assertEqual(root.property("totalPowerText"), "52.3")
+                self.assertEqual(root.property("powerSourceText"), "电池放电实测")
+                card = root.findChild(QObject, "powerCard")
+                self.assertTrue(card is not None)
                 for usage in (0, 42):
-                    sample["dgpu"] = {"power_state": "D0", "sleeping": False, "usage_percent": usage}
+                    sample["dgpu"] = {"power_state": "D0", "sleeping": False, "usage_percent": usage, "power_w": 12.3}
+                    sample["power"] = {"apu_w": 24.5, "dgpu_w": 12.3, "battery_w": 0.0, "total_w": 36.8, "source": "ac"}
                     bridge.powerChanged.emit()
                     self.assertEqual(root.property("gpuState"), f"{usage}%")
+                    self.assertEqual(root.property("totalPowerText"), "36.8")
+                    self.assertEqual(root.property("powerSourceText"), "整机估算 · APU + 独显")
                 sample["dgpu"] = sleeping
+                sample["power"] = dict(battery_power)
                 bridge.powerChanged.emit()
                 self.assertFalse(root.property("gpuSample"))
                 button = root.findChild(QObject, "windowsButton")

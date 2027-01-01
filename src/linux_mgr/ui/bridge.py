@@ -85,7 +85,7 @@ class ManagerBridge(QObject):
         cfg = load_config()
         self._poll_ms = int(cfg["general"].get("poll_interval_ms", 2000))
         self._power: dict[str, Any] = {}
-        self._power_history: dict[str, list[float]] = {"cpu": [], "memory": [], "igpu": [], "dgpu": [], "temp": []}
+        self._power_history: dict[str, list[float]] = {"cpu": [], "memory": [], "igpu": [], "dgpu": [], "temp": [], "power": []}
         self._history_limit: int = 30
         self._scripts: list[dict[str, Any]] = []
         self._selected_id: str = ""
@@ -284,6 +284,11 @@ class ManagerBridge(QObject):
             self._power_history["dgpu"] = []
         else:
             self._append_history("dgpu", usage)
+        power_total = (snap.get("power") or {}).get("total_w")
+        if power_total is None:
+            self._power_history["power"] = []
+        else:
+            self._append_history("power", power_total)
         self._append_history("temp", temp_val)
         self.powerChanged.emit()
 
