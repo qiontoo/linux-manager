@@ -95,3 +95,100 @@ class TestReleases(unittest.TestCase):
         self.assertEqual(m["gitea_repo"], "git.gtahub.st/watoomz/Sabre")
         self.assertTrue(m["has_update"])
         self.assertNotIn("Authorization", service._gitea_headers())
+
+    def test_radicle_release_url_and_validation(self) -> None:
+        self.app.pop("github_repo", None)
+        self.app["radicle_repo"] = "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"
+        self.app["radicle_branch"] = "unstable"
+        self.assertEqual(
+            service.release_url("demo"),
+            "https://radicle.network/nodes/pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+        )
+        for bad in (
+            "",
+            "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            "pengvin.radicle.garden",
+            "pengvin.radicle.garden/z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            "https://pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            "localhost/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b.git",
+            "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b?x=1",
+        ):
+            with self.subTest(radicle_repo=bad), self.assertRaises(ValueError):
+                self.app["radicle_repo"] = bad
+                service.release_url("demo")
+
+    def test_radicle_check_updates_and_release_notes(self) -> None:
+        self.app.pop("github_repo", None)
+        self.app["radicle_repo"] = "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b"
+        self.app["radicle_branch"] = "unstable"
+        self.app["source"] = "source"
+        self.app["version_cmd"] = "pengvin --version"
+        head = "1188c08fb99caebf284a2c0707f519e188a2c83e"
+        with patch.object(service, "_fetch_radicle_branch_head", return_value=head) as fetch_head, \
+                patch.object(service, "_run_short_cmd", return_value="PengVIn 0.3.3 (unstable 1188c08f)"):
+            report = service.check_updates(source="managed")
+        fetch_head.assert_called_once_with(
+            "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b", "unstable"
+        )
+        self.assertEqual(len(report["managed_updates"]), 1)
+        m = report["managed_updates"][0]
+        self.assertEqual(m["radicle_repo"], "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b")
+        self.assertEqual(m["radicle_branch"], "unstable")
+        self.assertEqual(m["latest_commit"], head)
+        self.assertFalse(m["has_update"])
+
+        newer = "ffffffffffffffffffffffffffffffffffffffff"
+        with patch.object(service, "_fetch_radicle_branch_head", return_value=newer), \
+                patch.object(service, "_run_short_cmd", return_value="PengVIn 0.3.3 (unstable 1188c08f)"):
+            report = service.check_updates(source="managed")
+        m = report["managed_updates"][0]
+        self.assertTrue(m["has_update"])
+        self.assertEqual(m["latest_version"], newer[:8])
+
+        commit_detail = {
+            "commit": {
+                "id": head,
+                "summary": "Route B shader precompile tweaks",
+                "description": "Reduce compile workers and fix cache path.",
+                "committer": {"time": 1767240000},
+            }
+        }
+        with patch.object(service, "_fetch_radicle_branch_head", return_value=head), \
+                patch.object(service, "_fetch_radicle_commit", return_value=commit_detail) as fetch_commit:
+            notes = service.fetch_release_notes("demo", use_cache=False)
+        fetch_commit.assert_called_once_with(
+            "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b", head
+        )
+        self.assertEqual(notes["tag"], head[:8])
+        self.assertEqual(notes["branch"], "unstable")
+        self.assertEqual(notes["commit"], head)
+        self.assertIn("Route B shader precompile tweaks", notes["formatted"])
+        self.assertIn("Reduce compile workers", notes["formatted"])
+
+
+class TestRadicleRegistry(unittest.TestCase):
+    def test_register_persists_radicle_fields_and_timeout(self) -> None:
+        registry = {"items": []}
+        with patch.object(service, "_load_registry", return_value=registry):
+            res = service.register_app(
+                app_id="pengvin",
+                name="PengVIn Nightly",
+                source="source",
+                radicle_repo="pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+                radicle_branch="unstable",
+                update_cmd="/home/qiont/.local/bin/pengvin-update",
+                update_timeout_sec=1200,
+                dry_run=True,
+            )
+        item = res["item"]
+        self.assertEqual(item["radicle_repo"], "pengvin.radicle.garden/rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b")
+        self.assertEqual(item["radicle_branch"], "unstable")
+        self.assertEqual(item["update_cmd"], "/home/qiont/.local/bin/pengvin-update")
+        self.assertEqual(item["update_timeout_sec"], 1200)
+
+    def test_update_timeout_falls_back_to_default(self) -> None:
+        self.assertEqual(service._update_timeout({}), 180.0)
+        self.assertEqual(service._update_timeout({"update_timeout_sec": 0}), 180.0)
+        self.assertEqual(service._update_timeout({"update_timeout_sec": "bad"}), 180.0)
+        self.assertEqual(service._update_timeout({"update_timeout_sec": 1200}), 1200.0)

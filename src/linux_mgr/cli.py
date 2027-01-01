@@ -237,10 +237,13 @@ def _format_updates_text(report: dict[str, Any]) -> str:
             reboot_tag = "（需重启）" if item.get("needs_reboot") else ""
             lines.append(f"  - {item['name']}: {cur} -> {lat}{reboot_tag}")
     if report["managed_updates"]:
-        lines.append("\n[重点软件 GitHub 版本对比]")
+        lines.append("\n[重点软件版本对比]")
         for m in report["managed_updates"]:
             mark = "有更新" if m["has_update"] else "已是最新/待核对"
-            lines.append(f"  - {m['name']}: 当前 {m['current_version']} | 最新 {m['latest_version']} ({mark})")
+            source = ""
+            if m.get("radicle_repo"):
+                source = f" [Radicle {m['radicle_repo']}@{m.get('radicle_branch') or 'main'}]"
+            lines.append(f"  - {m['name']}: 当前 {m['current_version']} | 最新 {m['latest_version']} ({mark}){source}")
     if report.get("managed_manual"):
         lines.append(f"\n[闭源 / 内置更新软件 ({len(report['managed_manual'])} 项)]")
         for m in report["managed_manual"]:
@@ -259,7 +262,7 @@ def _format_discover_text(items: list[dict[str, Any]]) -> str:
             lines.append(f"\n[{grp}]")
             current_group = grp
         ver = f", v={item['version']}" if item.get("version") else ""
-        repo = item.get("github_repo") or item.get("gitea_repo") or ""
+        repo = item.get("github_repo") or item.get("gitea_repo") or item.get("radicle_repo") or ""
         badge = "可查更新" if item.get("ready_level") == "ready" else "待补源"
         repo_str = f" [{repo}]" if repo else ""
         ign = " [已忽略]" if item.get("ignored") else ""
@@ -422,7 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_disc.add_argument("--dry-run", action="store_true")
     p_apps_disc.add_argument("--json", action="store_true", dest="json_flag")
 
-    release = apps_sub.add_parser("release", help="显示纳管软件的 GitHub 最新发布页")
+    release = apps_sub.add_parser("release", help="显示纳管软件的 GitHub / Gitea / Radicle 发布页")
     release.add_argument("target")
     release.add_argument("--json", action="store_true", dest="json_flag")
 
@@ -442,7 +445,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_reg.add_argument("--version-cmd", default="")
     p_apps_reg.add_argument("--github-repo", default="")
     p_apps_reg.add_argument("--gitea-repo", default="")
+    p_apps_reg.add_argument("--radicle-repo", default="")
+    p_apps_reg.add_argument("--radicle-branch", default="")
     p_apps_reg.add_argument("--update-cmd", default="")
+    p_apps_reg.add_argument("--update-timeout-sec", type=int, default=0)
     p_apps_reg.add_argument("--update-note", default="")
     p_apps_reg.add_argument("--desc", default="")
     p_apps_reg.add_argument("--dry-run", action="store_true")
@@ -674,6 +680,8 @@ def main(argv: list[str] | None = None) -> int:
                                 version_cmd=item.get("version_cmd", ""),
                                 github_repo=item.get("github_repo", ""),
                                 gitea_repo=item.get("gitea_repo", ""),
+                                radicle_repo=item.get("radicle_repo", ""),
+                                radicle_branch=item.get("radicle_branch", ""),
                                 update_cmd=item.get("update_cmd", ""),
                                 update_note=item.get("update_note", ""),
                                 description=item.get("description", ""),
@@ -725,7 +733,10 @@ def main(argv: list[str] | None = None) -> int:
                     version_cmd=args.version_cmd,
                     github_repo=args.github_repo,
                     gitea_repo=args.gitea_repo,
+                    radicle_repo=args.radicle_repo,
+                    radicle_branch=args.radicle_branch,
                     update_cmd=args.update_cmd,
+                    update_timeout_sec=args.update_timeout_sec,
                     update_note=args.update_note,
                     description=args.desc,
                     dry_run=args.dry_run,

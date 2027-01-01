@@ -34,6 +34,12 @@ GITEA_REPO_RE = re.compile(
     r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)"
     r"/([A-Za-z0-9](?:-?[A-Za-z0-9])*)/([A-Za-z0-9._-]{1,100})"
 )
+RADICLE_REPO_RE = re.compile(
+    r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)"
+    r"/(rad:[A-Za-z0-9]{1,100})"
+)
+RADICLE_BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
+COMMIT_HASH_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9a-fA-F]{7,40}(?![0-9A-Fa-f])")
 DPKG_PKG_RE = re.compile(r"dpkg-query\s+.*?\s([a-z0-9][a-z0-9+.-]+)\s*(?:2>|;|\||$)")
 _EXCLUDED_ARCH_TOKENS = (
     "arm64",
@@ -519,7 +525,10 @@ def list_apps(view: str = "managed", group: str | None = None, include_version: 
             source = str(raw.get("source", "opt"))
             github_repo = str(raw.get("github_repo", ""))
             gitea_repo = str(raw.get("gitea_repo", ""))
+            radicle_repo = str(raw.get("radicle_repo", ""))
+            radicle_branch = str(raw.get("radicle_branch", "") or "main")
             update_cmd = str(raw.get("update_cmd", ""))
+            update_timeout_sec = int(_update_timeout(raw, default=0.0))
             update_note = str(raw.get("update_note", ""))
             version = _run_short_cmd(raw.get("version_cmd")) if include_version else ""
             exists = Path(install_dir).exists() if install_dir else True
@@ -533,7 +542,10 @@ def list_apps(view: str = "managed", group: str | None = None, include_version: 
                 "desktop_id": str(raw.get("desktop_id", "")),
                 "github_repo": github_repo,
                 "gitea_repo": gitea_repo,
+                "radicle_repo": radicle_repo,
+                "radicle_branch": radicle_branch,
                 "update_cmd": update_cmd,
+                "update_timeout_sec": update_timeout_sec,
                 "update_privileged": bool(raw.get("update_privileged", False)),
                 "update_note": update_note,
                 "update_url": _extract_url(update_note),
@@ -625,6 +637,42 @@ def _valid_gitea_repo(repo: str) -> bool:
     return _parse_gitea_repo(repo) is not None
 
 
+def _parse_radicle_repo(repo: str) -> tuple[str, str] | None:
+    if not isinstance(repo, str):
+        return None
+    match = RADICLE_REPO_RE.fullmatch(repo)
+    if not match:
+        return None
+    host, rid = match.groups()
+    if len(host) > 253 or not any(ch.isalpha() for ch in host):
+        return None
+    return host, rid
+
+
+def _valid_radicle_repo(repo: str) -> bool:
+    return _parse_radicle_repo(repo) is not None
+
+
+def _valid_radicle_branch(branch: str) -> bool:
+    if not isinstance(branch, str) or not RADICLE_BRANCH_RE.fullmatch(branch):
+        return False
+    return ".." not in branch and "//" not in branch and not branch.startswith("/") and not branch.endswith("/")
+
+
+def _radicle_branch(item: dict[str, Any]) -> str:
+    branch = str(item.get("radicle_branch") or "main").strip() or "main"
+    return branch
+
+
+def _update_timeout(item: dict[str, Any], default: float = 180.0) -> float:
+    raw = item.get("update_timeout_sec")
+    try:
+        value = int(raw) if raw is not None and raw != "" else 0
+    except (TypeError, ValueError):
+        value = 0
+    return float(value) if value > 0 else float(default)
+
+
 def _resolve_release_source(item: dict[str, Any], target: str) -> tuple[str, str]:
     raw_github = item.get("github_repo")
     if raw_github is not None and raw_github != "":
@@ -636,6 +684,11 @@ def _resolve_release_source(item: dict[str, Any], target: str) -> tuple[str, str
         if not _valid_gitea_repo(raw_gitea):
             raise ValueError(f"Invalid gitea_repo for '{target}': expected host/owner/repo")
         return "gitea", raw_gitea
+    raw_radicle = item.get("radicle_repo")
+    if raw_radicle is not None and raw_radicle != "":
+        if not _valid_radicle_repo(raw_radicle):
+            raise ValueError(f"Invalid or missing radicle_repo for '{target}': expected host/rad:rid")
+        return "radicle", raw_radicle
     raise ValueError(f"Invalid or missing github_repo for '{target}': expected owner/repo")
 
 
@@ -645,8 +698,11 @@ def release_url(target: str) -> str:
             kind, repo = _resolve_release_source(item, target)
             if kind == "github":
                 return f"https://github.com/{repo}/releases/latest"
-            host, owner, name = _parse_gitea_repo(repo) or ("", "", "")
-            return f"https://{host}/{owner}/{name}/releases/latest"
+            if kind == "gitea":
+                host, owner, name = _parse_gitea_repo(repo) or ("", "", "")
+                return f"https://{host}/{owner}/{name}/releases/latest"
+            host, rid = _parse_radicle_repo(repo) or ("", "")
+            return f"https://radicle.network/nodes/{host}/{rid}"
     raise KeyError(f"Managed app not found: {target}")
 
 
@@ -777,7 +833,8 @@ def fetch_release_notes(target: str, use_cache: bool = True) -> dict[str, Any]:
         raise KeyError(f"Managed app not found: {target}")
 
     kind, repo = _resolve_release_source(app_entry, target)
-    cache_key = repo if kind == "github" else f"gitea:{repo}"
+    branch = _radicle_branch(app_entry) if kind == "radicle" else ""
+    cache_key = repo if kind == "github" else (f"gitea:{repo}" if kind == "gitea" else f"radicle:{repo}@{branch}")
 
     if use_cache:
         with _RELEASE_NOTES_LOCK:
@@ -785,18 +842,49 @@ def fetch_release_notes(target: str, use_cache: bool = True) -> dict[str, Any]:
             if cached is not None:
                 return dict(cached)
 
+    commit = ""
     if kind == "github":
         release = _fetch_github_latest_release(repo)
         fallback_url = f"https://github.com/{repo}/releases/latest"
         provider_label = "GitHub"
-    else:
+    elif kind == "gitea":
         release = _fetch_gitea_latest_release(repo)
         host, owner, name_part = _parse_gitea_repo(repo) or ("", "", "")
         fallback_url = f"https://{host}/{owner}/{name_part}/releases/latest"
         provider_label = "Gitea"
+    else:
+        commit = _fetch_radicle_branch_head(repo, branch) or ""
+        fallback_url = _radicle_web_url(repo)
+        provider_label = "Radicle"
+        release = None
+        if commit:
+            detail = _fetch_radicle_commit(repo, commit) or {}
+            commit_obj = detail.get("commit") if isinstance(detail.get("commit"), dict) else detail
+            summary = str(commit_obj.get("summary") or "").strip()
+            description = str(commit_obj.get("description") or "").strip()
+            if summary and description and summary not in description:
+                body_text = f"{summary}\n\n{description}"
+            else:
+                body_text = description or summary
+            committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
+            timestamp = committer.get("time")
+            published = ""
+            if timestamp:
+                try:
+                    published = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(timestamp)))
+                except (TypeError, ValueError, OverflowError):
+                    published = ""
+            release = {
+                "tag_name": commit[:8],
+                "published_at": published,
+                "html_url": fallback_url,
+                "body": body_text or "（该提交未填写更新说明）",
+                "assets": [],
+            }
 
     if not release:
-        raise RuntimeError(f"无法从 {provider_label} ({repo}) 拉取最新发布说明")
+        target_label = f"{repo}@{branch}" if kind == "radicle" else repo
+        raise RuntimeError(f"无法从 {provider_label} ({target_label}) 拉取最新发布说明")
 
     deb_asset = None
     if kind == "github" and str(app_entry.get("source") or "") == "deb":
@@ -808,7 +896,8 @@ def fetch_release_notes(target: str, use_cache: bool = True) -> dict[str, Any]:
     date_str = published_raw[:10] if len(published_raw) >= 10 else published_raw
     html_url = str(release.get("html_url") or fallback_url)
     body = str(release.get("body") or "").strip()
-    formatted = format_release_notes(name, repo, release, deb_asset=deb_asset)
+    repo_display = f"{repo}@{branch}" if kind == "radicle" else repo
+    formatted = format_release_notes(name, repo_display, release, deb_asset=deb_asset)
 
     result: dict[str, Any] = {
         "id": target,
@@ -820,6 +909,9 @@ def fetch_release_notes(target: str, use_cache: bool = True) -> dict[str, Any]:
         "body": body,
         "formatted": formatted,
     }
+    if kind == "radicle":
+        result["branch"] = branch
+        result["commit"] = commit
     with _RELEASE_NOTES_LOCK:
         _RELEASE_NOTES_CACHE[cache_key] = dict(result)
     return result
@@ -868,6 +960,74 @@ def _fetch_gitea_latest_tag(repo: str, timeout: float = 12.0) -> str | None:
     host, owner, name = parsed
     url = f"https://{host}/api/v1/repos/{owner}/{name}/releases/latest"
     return _fetch_latest_tag_from_url(url, f"gitea:{repo}", _gitea_headers(), timeout=timeout)
+
+
+def _radicle_headers() -> dict[str, str]:
+    return {"Accept": "application/json", "User-Agent": "linux-manager/0.1"}
+
+
+def _radicle_api_base(repo: str) -> str | None:
+    parsed = _parse_radicle_repo(repo)
+    if not parsed:
+        return None
+    host, rid = parsed
+    return f"https://{host}/api/v1/repos/{rid}"
+
+
+def _radicle_web_url(repo: str) -> str:
+    parsed = _parse_radicle_repo(repo)
+    if not parsed:
+        return ""
+    host, rid = parsed
+    return f"https://radicle.network/nodes/{host}/{rid}"
+
+
+def _fetch_radicle_branch_head(repo: str, branch: str = "main", timeout: float = 12.0) -> str | None:
+    base = _radicle_api_base(repo)
+    if not base or not _valid_radicle_branch(branch):
+        return None
+    headers = _radicle_headers()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(base, headers=headers), timeout=timeout) as resp:
+            project = json.loads(resp.read().decode("utf-8"))
+        delegate = ""
+        for entry in project.get("delegates") or []:
+            did = str(entry.get("id") or "").strip()
+            if did.startswith("did:key:"):
+                did = did[len("did:key:"):]
+            if did:
+                delegate = did
+                break
+        if not delegate:
+            return None
+        remote_url = f"{base}/remotes/{delegate}"
+        with urllib.request.urlopen(urllib.request.Request(remote_url, headers=headers), timeout=timeout) as resp:
+            remote = json.loads(resp.read().decode("utf-8"))
+        head = str((remote.get("heads") or {}).get(branch) or "").strip()
+        if not head:
+            refs = remote.get("refs") or {}
+            head = str(refs.get(f"refs/heads/{branch}") or "").strip()
+        return head or None
+    except Exception:
+        return None
+
+
+def _fetch_radicle_commit(repo: str, commit: str, timeout: float = 12.0) -> dict[str, Any] | None:
+    base = _radicle_api_base(repo)
+    if not base or not COMMIT_HASH_RE.fullmatch(commit or ""):
+        return None
+    try:
+        url = f"{base}/commits/{commit}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=_radicle_headers()), timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_commit_hash(text: str) -> str | None:
+    matches = COMMIT_HASH_RE.findall(text or "")
+    return matches[-1].lower() if matches else None
 
 
 def _extract_version_tuple(text: str) -> tuple[int, ...] | None:
@@ -1442,7 +1602,7 @@ def discover_unmanaged_apps(
         match = DPKG_PKG_RE.search(vcmd)
         if match:
             managed_pkgs.add(match.group(1).lower())
-        for rkey in ("github_repo", "gitea_repo"):
+        for rkey in ("github_repo", "gitea_repo", "radicle_repo"):
             if raw.get(rkey):
                 managed_repos.add(str(raw[rkey]).strip().lower())
 
@@ -1475,7 +1635,7 @@ def discover_unmanaged_apps(
         is_ignored = cid in ignored_ids
         if is_ignored and not include_ignored:
             continue
-        repo = str(cand.get("github_repo") or cand.get("gitea_repo") or "").strip().lower()
+        repo = str(cand.get("github_repo") or cand.get("gitea_repo") or cand.get("radicle_repo") or "").strip().lower()
         if repo and (repo in managed_repos or repo in seen_repos):
             continue
         if cand.get("install_dir") and cand["source"] != "deb":
@@ -1617,7 +1777,7 @@ def check_updates(
         managed_items = list_apps(view="managed", include_version=True)
         remote_items: list[dict[str, Any]] = []
         for item in managed_items:
-            if item.get("github_repo") or item.get("gitea_repo"):
+            if item.get("github_repo") or item.get("gitea_repo") or item.get("radicle_repo"):
                 remote_items.append(item)
             elif item.get("update_note"):
                 report["managed_manual"].append(
@@ -1632,14 +1792,32 @@ def check_updates(
         def _check_one(item: dict[str, Any]) -> dict[str, Any]:
             github_repo = item.get("github_repo", "")
             gitea_repo = item.get("gitea_repo", "")
+            radicle_repo = item.get("radicle_repo", "")
+            radicle_branch = _radicle_branch(item) if radicle_repo else ""
+            latest_commit = ""
+            cur = item.get("version", "")
             if github_repo:
                 latest = _fetch_github_latest_tag(github_repo)
-            else:
+                cur_v = _extract_version_tuple(cur)
+                lat_v = _extract_version_tuple(latest or "")
+                has_update = bool(cur_v and lat_v and lat_v > cur_v)
+            elif gitea_repo:
                 latest = _fetch_gitea_latest_tag(gitea_repo)
-            cur = item.get("version", "")
-            cur_v = _extract_version_tuple(cur)
-            lat_v = _extract_version_tuple(latest or "")
-            has_update = bool(cur_v and lat_v and lat_v > cur_v)
+                cur_v = _extract_version_tuple(cur)
+                lat_v = _extract_version_tuple(latest or "")
+                has_update = bool(cur_v and lat_v and lat_v > cur_v)
+            elif radicle_repo:
+                latest_commit = _fetch_radicle_branch_head(radicle_repo, radicle_branch) or ""
+                latest = latest_commit[:8] if latest_commit else "查询失败"
+                cur_commit = _extract_commit_hash(cur)
+                has_update = bool(
+                    latest_commit
+                    and cur_commit
+                    and not latest_commit.lower().startswith(cur_commit)
+                )
+            else:
+                latest = "查询失败"
+                has_update = False
             return {
                 "id": item["id"],
                 "name": item["name"],
@@ -1650,6 +1828,9 @@ def check_updates(
                 "launch_cmd": item.get("launch_cmd", ""),
                 "github_repo": github_repo,
                 "gitea_repo": gitea_repo,
+                "radicle_repo": radicle_repo,
+                "radicle_branch": radicle_branch,
+                "latest_commit": latest_commit,
                 "current_version": cur or "未知",
                 "latest_version": latest or "查询失败",
                 "has_update": has_update,
@@ -1877,7 +2058,7 @@ def run_update(
                 )
                 rc, output = _run_streaming(
                     exec_cmd,
-                    timeout=180.0,
+                    timeout=_update_timeout(item),
                     on_line=lambda line: _emit_progress(
                         progress_cb, "执行更新", -1, line.strip()[:80], log_line=line.rstrip()
                     ),
@@ -1887,7 +2068,7 @@ def run_update(
                 _emit_progress(progress_cb, "更新完成", 100, f"{target} 更新完成")
                 return {"ok": True, "dry_run": False, "target": target, "output": output}
 
-            repo = item.get("github_repo", "")
+            repo = item.get("github_repo", "") or item.get("gitea_repo", "") or item.get("radicle_repo", "")
             if item.get("source") == "deb" and _valid_github_repo(repo):
                 _emit_progress(progress_cb, "查询最新版本", 5, f"正在从 {repo} 获取发布信息...")
                 release = _fetch_github_latest_release(repo)
@@ -1996,7 +2177,10 @@ def register_app(
     version_cmd: str = "",
     github_repo: str = "",
     gitea_repo: str = "",
+    radicle_repo: str = "",
+    radicle_branch: str = "",
     update_cmd: str = "",
+    update_timeout_sec: int = 0,
     update_note: str = "",
     description: str = "",
     dry_run: bool = False,
@@ -2022,8 +2206,14 @@ def register_app(
         entry["github_repo"] = github_repo
     if gitea_repo:
         entry["gitea_repo"] = gitea_repo
+    if radicle_repo:
+        entry["radicle_repo"] = radicle_repo
+    if radicle_branch:
+        entry["radicle_branch"] = radicle_branch
     if update_cmd:
         entry["update_cmd"] = update_cmd
+    if update_timeout_sec and int(update_timeout_sec) > 0:
+        entry["update_timeout_sec"] = int(update_timeout_sec)
     if update_note:
         entry["update_note"] = update_note
 

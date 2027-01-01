@@ -101,7 +101,7 @@ class ManagerBridge(QObject):
         self._available_updates: list[dict[str, Any]] = []
         self._discovered_apps: list[dict[str, Any]] = []
         self._discovering_apps = False
-        self._updates_log: str = "正在自动检查更新（APT / Snap / Flatpak / 固件 / 重点软件 GitHub 版本）..."
+        self._updates_log: str = "正在自动检查更新（APT / Snap / Flatpak / 固件 / 重点软件版本）..."
         self._summary_updates_log: str = self._updates_log
         self._live_log_lines: list[str] = []
         self._polling_power = False
@@ -690,7 +690,11 @@ class ManagerBridge(QObject):
                     desktop_id=str(candidate.get("desktop_id") or ""),
                     version_cmd=str(candidate.get("version_cmd") or ""),
                     github_repo=str(candidate.get("github_repo") or ""),
+                    gitea_repo=str(candidate.get("gitea_repo") or ""),
+                    radicle_repo=str(candidate.get("radicle_repo") or ""),
+                    radicle_branch=str(candidate.get("radicle_branch") or ""),
                     update_cmd=str(candidate.get("update_cmd") or ""),
+                    update_timeout_sec=int(candidate.get("update_timeout_sec") or 0),
                     update_note=str(candidate.get("update_note") or ""),
                     description=str(candidate.get("description") or ""),
                     dry_run=False,
@@ -722,7 +726,11 @@ class ManagerBridge(QObject):
                         desktop_id=str(cand.get("desktop_id") or ""),
                         version_cmd=str(cand.get("version_cmd") or ""),
                         github_repo=str(cand.get("github_repo") or ""),
+                        gitea_repo=str(cand.get("gitea_repo") or ""),
+                        radicle_repo=str(cand.get("radicle_repo") or ""),
+                        radicle_branch=str(cand.get("radicle_branch") or ""),
                         update_cmd=str(cand.get("update_cmd") or ""),
+                        update_timeout_sec=int(cand.get("update_timeout_sec") or 0),
                         update_note=str(cand.get("update_note") or ""),
                         description=str(cand.get("description") or ""),
                         dry_run=False,
@@ -804,7 +812,7 @@ class ManagerBridge(QObject):
         self._requested_notes_id = target
         self._loading_release_notes = True
         self.updateStatusChanged.emit()
-        self._updates_log = f"正在从 GitHub 拉取 {target} 的最新更新内容..."
+        self._updates_log = f"正在从更新源拉取 {target} 的最新更新内容..."
         self.updatesLogChanged.emit()
 
         def worker() -> None:
@@ -891,12 +899,17 @@ class ManagerBridge(QObject):
                         reboot_tag = "（需重启）" if item.get("needs_reboot") else ""
                         lines.append(f"  - {item['name']}: {cur} -> {lat}{reboot_tag}")
                 if report["managed_updates"]:
-                    lines.append("\n[重点软件 GitHub 版本对比]")
+                    lines.append("\n[重点软件版本对比]")
                     for m in report["managed_updates"]:
                         mark = "有新版本" if m["has_update"] else "未发现更新"
                         if m["latest_version"] == "查询失败" or m["current_version"] == "未知":
                             mark = "无法比较"
-                        lines.append(f"  - {m['name']}: 本地 {m['current_version']} | 最新 {m['latest_version']} ({mark})")
+                        source = ""
+                        if m.get("radicle_repo"):
+                            source = f" [Radicle {m['radicle_repo']}@{m.get('radicle_branch') or 'main'}]"
+                        lines.append(
+                            f"  - {m['name']}: 本地 {m['current_version']} | 最新 {m['latest_version']} ({mark}){source}"
+                        )
                 if report.get("managed_manual"):
                     lines.append(f"\n[闭源 / 内置更新软件 ({len(report['managed_manual'])} 项)]")
                     for m in report["managed_manual"]:
@@ -960,11 +973,14 @@ class ManagerBridge(QObject):
                         can_auto = bool(m.get("can_auto_update"))
                         gh_repo = m.get("github_repo", "")
                         gt_repo = m.get("gitea_repo", "")
-                        repo_desc = (
-                            f"GitHub ({gh_repo}) 有新版本 {m['latest_version']}"
-                            if gh_repo
-                            else f"Gitea ({gt_repo}) 有新版本 {m['latest_version']}"
-                        )
+                        rad_repo = m.get("radicle_repo", "")
+                        rad_branch = m.get("radicle_branch", "") or "main"
+                        if gh_repo:
+                            repo_desc = f"GitHub ({gh_repo}) 有新版本 {m['latest_version']}"
+                        elif gt_repo:
+                            repo_desc = f"Gitea ({gt_repo}) 有新版本 {m['latest_version']}"
+                        else:
+                            repo_desc = f"Radicle ({rad_repo}@{rad_branch}) 有新提交 {m['latest_version']}"
                         unified_updates.append(
                             {
                                 "id": m["id"],
@@ -976,6 +992,8 @@ class ManagerBridge(QObject):
                                 "launch_cmd": m.get("launch_cmd", ""),
                                 "github_repo": gh_repo,
                                 "gitea_repo": gt_repo,
+                                "radicle_repo": rad_repo,
+                                "radicle_branch": rad_branch,
                                 "version": f"{m['current_version']} → {m['latest_version']}",
                                 "description": repo_desc,
                                 "install_dir": m.get("install_dir", ""),
