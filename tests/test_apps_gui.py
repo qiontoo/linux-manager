@@ -183,6 +183,18 @@ class TestAppsGui(unittest.TestCase):
                 "update_target": "apt:curl",
                 "description": "APT 包可更新",
             },
+            {
+                "id": "fwupd:dev-01",
+                "name": "System Firmware",
+                "group": "固件可更新 (fwupd)",
+                "source": "fwupd",
+                "icon": "application-x-firmware",
+                "version": "1.0.0 → 1.1.0",
+                "install_dir": "",
+                "can_auto_update": True,
+                "update_target": "fwupd:dev-01",
+                "description": "BIOS security update；更新后需重启生效",
+            },
         ]
         progress = {
             "active": True,
@@ -220,3 +232,46 @@ class TestAppsGui(unittest.TestCase):
                 self.assertEqual(len(view.errors()), 0, [error.toString() for error in view.errors()])
                 view.close()
                 view.setSource(QUrl())
+
+    def test_foreground_periodic_auto_recheck(self) -> None:
+        from linux_mgr.ui.bridge import ManagerBridge
+
+        now = [1000.0]
+        cfg = {
+            "general": {"poll_interval_ms": 2000},
+            "apps": {"update_check_interval_minutes": 60},
+        }
+        with (
+            patch.dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software"),
+            patch("linux_mgr.ui.bridge.load_config", return_value=cfg),
+            patch("linux_mgr.ui.bridge.time.monotonic", side_effect=lambda: now[0]),
+        ):
+            _app = QGuiApplication.instance() or QGuiApplication([])
+            bridge = ManagerBridge()
+            calls: list[str] = []
+
+            def fake_check(source: str = "all", notify_if_clean: bool = True, refresh_apt: bool = False) -> None:
+                calls.append(source)
+                if source == "all":
+                    bridge._last_update_check_monotonic = now[0]
+
+            with (
+                patch.object(bridge, "refreshPower"),
+                patch.object(bridge, "refreshScripts"),
+                patch.object(bridge, "refreshApps"),
+                patch.object(bridge, "discoverApps"),
+                patch.object(bridge, "_start_update_check", side_effect=fake_check),
+            ):
+                bridge.set_foreground(True)
+                self.assertEqual(len(calls), 1)
+
+                bridge.set_foreground(False)
+                now[0] += 300.0
+                bridge.set_foreground(True)
+                self.assertEqual(len(calls), 1)
+
+                bridge.set_foreground(False)
+                now[0] += 3600.0
+                bridge.set_foreground(True)
+                self.assertEqual(len(calls), 2)
+            bridge.shutdown()

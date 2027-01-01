@@ -27,6 +27,7 @@ Kirigami.Page {
         if (src === "apt") return "#f59e0b"
         if (src === "snap") return "#ec4899"
         if (src === "flatpak") return "#06b6d4"
+        if (src === "fwupd") return "#f97316"
         return "#6b7280"
     }
 
@@ -40,6 +41,7 @@ Kirigami.Page {
         if (src === "apt") return "APT"
         if (src === "snap") return "Snap"
         if (src === "flatpak") return "Flatpak"
+        if (src === "fwupd") return "固件"
         return src || "app"
     }
 
@@ -272,6 +274,12 @@ Kirigami.Page {
                     icon.name: "package-x-generic"
                     enabled: !page.isBusyUpdating()
                     onClicked: managerBridge.triggerUpdate("snap")
+                }
+                Controls.Button {
+                    text: "一键更新全部固件"
+                    icon.name: "application-x-firmware"
+                    enabled: !page.isBusyUpdating()
+                    onClicked: managerBridge.triggerUpdate("fwupd")
                 }
             }
         }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -100,11 +101,16 @@ class ManagerBridge(QObject):
         self._available_updates: list[dict[str, Any]] = []
         self._discovered_apps: list[dict[str, Any]] = []
         self._discovering_apps = False
-        self._updates_log: str = "正在自动检查更新（APT / Snap / Flatpak / 重点软件 GitHub 版本）..."
+        self._updates_log: str = "正在自动检查更新（APT / Snap / Flatpak / 固件 / 重点软件 GitHub 版本）..."
         self._summary_updates_log: str = self._updates_log
         self._live_log_lines: list[str] = []
         self._polling_power = False
         self._checking_updates = False
+        self._update_recheck_seconds: float = max(
+            0.0,
+            float((cfg.get("apps") or {}).get("update_check_interval_minutes", 360)) * 60.0,
+        )
+        self._last_update_check_monotonic: float | None = None
         self._updating_target = ""
         self._loading_release_notes = False
         self._requested_notes_id = ""
@@ -152,13 +158,24 @@ class ManagerBridge(QObject):
             return
         self._timer.start()
         self.refreshPower()
-        if self._started:
+        if not self._started:
+            self._started = True
+            self.refreshScripts()
+            self.refreshApps("managed")
+            self.discoverApps()
+            self._start_update_check("all", notify_if_clean=False)
             return
-        self._started = True
-        self.refreshScripts()
-        self.refreshApps("managed")
-        self.discoverApps()
-        self._start_update_check("all", notify_if_clean=False)
+        if self._should_auto_recheck_updates():
+            self._start_update_check("all", notify_if_clean=False)
+
+    def _should_auto_recheck_updates(self) -> bool:
+        if self._update_recheck_seconds <= 0:
+            return False
+        if self._checking_updates or self._updating_target:
+            return False
+        if self._last_update_check_monotonic is None:
+            return True
+        return (time.monotonic() - self._last_update_check_monotonic) >= self._update_recheck_seconds
 
     @property
     def is_foreground(self) -> bool:
@@ -834,6 +851,8 @@ class ManagerBridge(QObject):
         if self._checking_updates:
             return
         self._checking_updates = True
+        if source == "all":
+            self._last_update_check_monotonic = time.monotonic()
         self._update_status = "正在刷新 APT 索引并检查更新…" if refresh_apt else "正在检查更新…"
         self.updateStatusChanged.emit()
         self._updatesLogReady.emit("正在刷新 APT 索引并检查更新，请稍候..." if refresh_apt else "正在检查更新，请稍候...")
@@ -842,8 +861,9 @@ class ManagerBridge(QObject):
             try:
                 report = check_updates(source=source, refresh_apt=refresh_apt, privilege_mode="gui")
                 s = report["summary"]
+                fwupd_count = int(s.get("fwupd_count", 0))
                 lines = [
-                    f"检查完成：APT 可更新 {s['apt_count']} 项 | Snap {s['snap_count']} 项 | Flatpak {s['flatpak_count']} 项 | 重点软件可更新 {s['managed_updates_count']} 项",
+                    f"检查完成：APT 可更新 {s['apt_count']} 项 | Snap {s['snap_count']} 项 | Flatpak {s['flatpak_count']} 项 | 固件 {fwupd_count} 项 | 重点软件可更新 {s['managed_updates_count']} 项",
                 ]
                 if report.get("apt_refreshed"):
                     lines.append("APT 索引：已执行 apt-get update 刷新")
@@ -863,6 +883,13 @@ class ManagerBridge(QObject):
                     lines.append("\n[Flatpak 可更新]")
                     for item in report["flatpak_updates"]:
                         lines.append(f"  - {item['name']}: -> {item['latest_version']}")
+                if report.get("fwupd_updates"):
+                    lines.append("\n[固件可更新 (fwupd)]")
+                    for item in report["fwupd_updates"]:
+                        cur = item.get("current_version") or "未知"
+                        lat = item.get("latest_version") or "未知"
+                        reboot_tag = "（需重启）" if item.get("needs_reboot") else ""
+                        lines.append(f"  - {item['name']}: {cur} -> {lat}{reboot_tag}")
                 if report["managed_updates"]:
                     lines.append("\n[重点软件 GitHub 版本对比]")
                     for m in report["managed_updates"]:
@@ -907,6 +934,27 @@ class ManagerBridge(QObject):
                             "update_target": "flatpak",
                         }
                     )
+                for item in report.get("fwupd_updates") or []:
+                    device_id = str(item.get("device_id") or "").strip()
+                    cur = item.get("current_version") or "未知"
+                    lat = item.get("latest_version") or "未知"
+                    reboot_note = "更新后需重启生效" if item.get("needs_reboot") else ""
+                    desc_parts = [p for p in [item.get("summary") or f"固件可更新到 {lat}", reboot_note] if p]
+                    unified_updates.append(
+                        {
+                            "id": f"fwupd:{device_id}" if device_id else f"fwupd:{item['name']}",
+                            "name": item["name"],
+                            "group": "固件可更新 (fwupd)",
+                            "source": "fwupd",
+                            "icon": item.get("icon") or "application-x-firmware",
+                            "version": f"{cur} → {lat}",
+                            "description": "；".join(desc_parts),
+                            "install_dir": "",
+                            "update_note": "通过 fwupdmgr 更新（部分固件需重启生效）",
+                            "can_auto_update": True,
+                            "update_target": f"fwupd:{device_id}" if device_id else "fwupd",
+                        }
+                    )
                 for m in report["managed_updates"]:
                     if m.get("has_update"):
                         can_auto = bool(m.get("can_auto_update"))
@@ -949,6 +997,7 @@ class ManagerBridge(QObject):
                     s["apt_count"]
                     + s["snap_count"]
                     + s["flatpak_count"]
+                    + fwupd_count
                     + s["managed_updates_count"]
                 )
                 self._checkFinished.emit(f"发现 {total_updates} 项更新" if total_updates else "未发现可用更新")

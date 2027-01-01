@@ -584,6 +584,62 @@ class TestCoreAndModules(unittest.TestCase):
             terminate_process(1, dry_run=True)
         self.assertTrue(terminate_process(99999, dry_run=True)["ok"])
 
+    def test_fwupd_check_and_run_update(self) -> None:
+        import json
+        import subprocess
+        from unittest.mock import patch
+        from linux_mgr.modules.apps.service import check_updates, list_fwupd_updates
+
+        payload = {
+            "Devices": [
+                {
+                    "DeviceId": "dev-01",
+                    "Name": "System Firmware",
+                    "Version": "1.0.0",
+                    "Vendor": "Mechrevo",
+                    "Flags": ["internal", "needs-reboot"],
+                    "Icons": ["computer"],
+                    "Releases": [{"Version": "1.1.0", "Summary": "BIOS security update"}],
+                },
+                {
+                    "DeviceId": "dev-02",
+                    "Name": "No Release Device",
+                    "Version": "2.0",
+                    "Releases": [],
+                },
+            ]
+        }
+        fake_proc = subprocess.CompletedProcess(
+            args=["fwupdmgr", "get-updates", "--json", "--no-authenticate"],
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr="",
+        )
+        with (
+            patch("linux_mgr.modules.apps.service.shutil.which", return_value="/usr/bin/fwupdmgr"),
+            patch("linux_mgr.modules.apps.service.subprocess.run", return_value=fake_proc),
+        ):
+            items = list_fwupd_updates()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["device_id"], "dev-01")
+            self.assertEqual(items[0]["latest_version"], "1.1.0")
+            self.assertTrue(items[0]["needs_reboot"])
+
+            report = check_updates(source="fwupd")
+            self.assertEqual(report["summary"]["fwupd_count"], 1)
+            self.assertEqual(len(report["fwupd_updates"]), 1)
+
+        fw_all = run_update("fwupd", dry_run=True)
+        self.assertTrue(fw_all["ok"])
+        self.assertEqual(fw_all["command"], ["fwupdmgr", "update", "-y", "--no-reboot-check"])
+
+        fw_one = run_update("fwupd:dev-01", dry_run=True)
+        self.assertTrue(fw_one["ok"])
+        self.assertEqual(fw_one["command"], ["fwupdmgr", "update", "-y", "--no-reboot-check", "dev-01"])
+
+        with self.assertRaises(ValueError):
+            run_update("fwupd:bad;rm -rf /", dry_run=True)
+
 
 if __name__ == "__main__":
     unittest.main()

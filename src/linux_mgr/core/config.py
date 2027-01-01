@@ -21,6 +21,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "apps": {
         "ignored_discover": [],
+        "update_check_interval_minutes": 360,
     },
 }
 

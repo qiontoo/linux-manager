@@ -28,6 +28,7 @@ FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
 VERSION_NUM_RE = re.compile(r"\d+(?:\.\d+)+")
 URL_RE = re.compile(r"https?://[^\s）)]+")
 APT_PKG_RE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+FWUPD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]{1,100}")
 GITEA_REPO_RE = re.compile(
     r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)"
@@ -226,6 +227,8 @@ def resolve_app_icon(item: dict[str, Any], desktop_icons: dict[str, str] | None 
         return "system-software-update"
     if source in {"snap", "flatpak"}:
         return "package-x-generic"
+    if source == "fwupd":
+        return "application-x-firmware"
     return "application-x-executable"
 
 
@@ -1500,6 +1503,61 @@ def discover_unmanaged_apps(
     return discovered
 
 
+def list_fwupd_updates() -> list[dict[str, Any]]:
+    if not shutil.which("fwupdmgr"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["fwupdmgr", "get-updates", "--json", "--no-authenticate"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        return []
+    try:
+        payload = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return []
+    devices = payload.get("Devices") if isinstance(payload, dict) else None
+    if not isinstance(devices, list):
+        return []
+    updates: list[dict[str, Any]] = []
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        releases = dev.get("Releases")
+        if not isinstance(releases, list) or not releases:
+            continue
+        rel = releases[0] if isinstance(releases[0], dict) else {}
+        device_id = str(dev.get("DeviceId") or "").strip()
+        name = str(dev.get("Name") or device_id or "未知固件设备").strip()
+        current_version = str(dev.get("Version") or "").strip()
+        latest_version = str(rel.get("Version") or "").strip()
+        summary = str(rel.get("Summary") or dev.get("Summary") or "").strip()
+        vendor = str(dev.get("Vendor") or "").strip()
+        flags = dev.get("Flags") if isinstance(dev.get("Flags"), list) else []
+        icons = dev.get("Icons") if isinstance(dev.get("Icons"), list) else []
+        icon = str(icons[0]).strip() if icons and str(icons[0]).strip() else "application-x-firmware"
+        updates.append(
+            {
+                "device_id": device_id,
+                "name": name,
+                "current_version": current_version,
+                "latest_version": latest_version,
+                "summary": summary,
+                "vendor": vendor,
+                "needs_reboot": "needs-reboot" in flags,
+                "icon": icon,
+            }
+        )
+    return updates
+
+
 def check_updates(
     source: str = "all",
     refresh_apt: bool = False,
@@ -1509,6 +1567,7 @@ def check_updates(
         "apt_upgradable": [],
         "snap_updates": [],
         "flatpak_updates": [],
+        "fwupd_updates": [],
         "managed_updates": [],
         "managed_manual": [],
         "apt_refreshed": False,
@@ -1550,6 +1609,9 @@ def check_updates(
                 report["flatpak_updates"].append(
                     {"name": parts[0].strip(), "latest_version": parts[1].strip() if len(parts) > 1 else ""}
                 )
+
+    if source in ("all", "fwupd"):
+        report["fwupd_updates"] = list_fwupd_updates()
 
     if source in ("all", "managed"):
         managed_items = list_apps(view="managed", include_version=True)
@@ -1605,6 +1667,7 @@ def check_updates(
         "apt_count": len(report["apt_upgradable"]),
         "snap_count": len(report["snap_updates"]),
         "flatpak_count": len(report["flatpak_updates"]),
+        "fwupd_count": len(report["fwupd_updates"]),
         "managed_updates_count": sum(1 for m in report["managed_updates"] if m.get("has_update")),
         "managed_checked_count": len(report["managed_updates"]),
         "managed_manual_count": len(report["managed_manual"]),
@@ -1750,6 +1813,29 @@ def run_update(
             raise RuntimeError(output or f"flatpak update failed ({rc})")
         _emit_progress(progress_cb, "更新完成", 100, "Flatpak 更新完成")
         return {"ok": True, "dry_run": False, "target": "flatpak", "output": output}
+
+    if target == "fwupd" or target.startswith("fwupd:"):
+        device_id = target[6:].strip() if target.startswith("fwupd:") else ""
+        if target.startswith("fwupd:") and not FWUPD_ID_RE.fullmatch(device_id):
+            raise ValueError(f"Invalid fwupd device ID: {device_id}")
+        cmd = ["fwupdmgr", "update", "-y", "--no-reboot-check"]
+        if device_id:
+            cmd.append(device_id)
+        if dry_run:
+            return {"ok": True, "dry_run": True, "target": target, "command": cmd}
+        if not shutil.which("fwupdmgr"):
+            raise RuntimeError("未检测到 fwupdmgr，无法执行固件更新")
+        _emit_progress(progress_cb, "准备固件更新", -1, "正在等待管理员授权并更新固件...")
+        elevated = build_privileged_command(cmd, mode=privilege_mode)
+        rc, output = _run_streaming(
+            elevated,
+            timeout=300.0,
+            on_line=lambda line: _emit_progress(progress_cb, "更新固件", -1, line.strip()[:80], log_line=line.rstrip()),
+        )
+        if rc not in (0, 2):
+            raise RuntimeError(output or f"fwupdmgr update failed ({rc})")
+        _emit_progress(progress_cb, "更新完成", 100, "固件更新完成（部分固件需重启生效）")
+        return {"ok": True, "dry_run": False, "target": target, "output": output}
 
     if target.startswith("apt:"):
         pkg = target[4:].strip()

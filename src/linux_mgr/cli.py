@@ -209,7 +209,7 @@ def _format_apps_text(items: list[dict[str, Any]]) -> str:
 def _format_updates_text(report: dict[str, Any]) -> str:
     s = report["summary"]
     lines = [
-        f"可更新汇总: APT {s['apt_count']} 项 | Snap {s['snap_count']} 项 | Flatpak {s['flatpak_count']} 项 | 重点纳管 {s['managed_updates_count']} 项",
+        f"可更新汇总: APT {s['apt_count']} 项 | Snap {s['snap_count']} 项 | Flatpak {s['flatpak_count']} 项 | 固件 {s.get('fwupd_count', 0)} 项 | 重点纳管 {s['managed_updates_count']} 项",
     ]
     if report.get("apt_refreshed"):
         lines.append("APT 索引: 已刷新最新缓存")
@@ -229,6 +229,13 @@ def _format_updates_text(report: dict[str, Any]) -> str:
         lines.append("\n[Flatpak 可更新]")
         for item in report["flatpak_updates"]:
             lines.append(f"  - {item['name']}: -> {item['latest_version']}")
+    if report.get("fwupd_updates"):
+        lines.append("\n[固件可更新 (fwupd)]")
+        for item in report["fwupd_updates"]:
+            cur = item.get("current_version") or "未知"
+            lat = item.get("latest_version") or "未知"
+            reboot_tag = "（需重启）" if item.get("needs_reboot") else ""
+            lines.append(f"  - {item['name']}: {cur} -> {lat}{reboot_tag}")
     if report["managed_updates"]:
         lines.append("\n[重点软件 GitHub 版本对比]")
         for m in report["managed_updates"]:
@@ -401,8 +408,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_apps_launch.add_argument("--dry-run", action="store_true")
     p_apps_launch.add_argument("--json", action="store_true", dest="json_flag")
 
-    p_apps_chk = apps_sub.add_parser("check-updates", help="检查 APT/Snap/Flatpak/重点软件更新")
-    p_apps_chk.add_argument("--source", choices=["all", "apt", "snap", "flatpak", "managed"], default="all")
+    p_apps_chk = apps_sub.add_parser("check-updates", help="检查 APT/Snap/Flatpak/固件/重点软件更新")
+    p_apps_chk.add_argument("--source", choices=["all", "apt", "snap", "flatpak", "fwupd", "managed"], default="all")
     p_apps_chk.add_argument("--refresh-apt", action="store_true", help="检查前先执行 apt-get update 刷新本地索引")
     p_apps_chk.add_argument("--json", action="store_true", dest="json_flag")
 
@@ -419,7 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     release.add_argument("target")
     release.add_argument("--json", action="store_true", dest="json_flag")
 
-    p_apps_upd = apps_sub.add_parser("update", help="触发更新（apt / snap / flatpak / 纳管软件 ID）")
+    p_apps_upd = apps_sub.add_parser("update", help="触发更新（apt / snap / flatpak / fwupd / 纳管软件 ID）")
     p_apps_upd.add_argument("target")
     p_apps_upd.add_argument("--dry-run", action="store_true")
     p_apps_upd.add_argument("--json", action="store_true", dest="json_flag")
