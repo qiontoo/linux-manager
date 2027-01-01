@@ -26,21 +26,22 @@ class GpuPolicyTests(unittest.TestCase):
             self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
 
     def test_giligili_only_restricted_on_amd_and_enabled(self):
-        for app, enabled, target, restrict in [
-            ("giligili",True,"amd",True), ("giligili",True,"nvidia",False),
-            ("giligili",False,"amd",False), ("giligili",True,"system",False),
-            ("steam",True,"amd",False),
-        ]:
-            with self.subTest(app=app,enabled=enabled,target=target), \
-                 patch.object(gpu,"current",return_value=target), \
-                 patch.object(gpu,"settings",return_value={app:enabled}), \
-                 patch.object(gpu,"giligili_amd",return_value=["bwrap","AppRun"]) as isolate, \
-                 patch.object(os,"execvpe") as execute:
-                gpu.launch(app,["AppRun"])
-                self.assertEqual(isolate.called,restrict)
-                self.assertEqual(execute.call_args.args[0],"bwrap" if restrict else "AppRun")
-                if target=="nvidia":
-                    self.assertEqual(execute.call_args.args[2]["__NV_PRIME_RENDER_OFFLOAD"],"1")
+        with tempfile.TemporaryDirectory() as d, patch.object(gpu, "CONFIG", Path(d) / "gpu.json"):
+            for app, enabled, target, restrict in [
+                ("giligili",True,"amd",True), ("giligili",True,"nvidia",False),
+                ("giligili",False,"amd",False), ("giligili",True,"system",False),
+                ("steam",True,"amd",False),
+            ]:
+                with self.subTest(app=app,enabled=enabled,target=target), \
+                     patch.object(gpu,"current",return_value=target), \
+                     patch.object(gpu,"settings",return_value={app:enabled}), \
+                     patch.object(gpu,"giligili_amd",return_value=["bwrap","AppRun"]) as isolate, \
+                     patch.object(os,"execvpe") as execute:
+                    gpu.launch(app,["AppRun"])
+                    self.assertEqual(isolate.called,restrict)
+                    self.assertEqual(execute.call_args.args[0],"bwrap" if restrict else "AppRun")
+                    if target=="nvidia":
+                        self.assertEqual(execute.call_args.args[2]["__NV_PRIME_RENDER_OFFLOAD"],"1")
 
     def test_all_power_combinations(self):
         for ac in (False, True, None):
@@ -52,7 +53,9 @@ class GpuPolicyTests(unittest.TestCase):
 
     def test_argv_and_inherited_prime(self):
         argv = ["program","a b","--option","https://test.invalid/?a=1&b=2"]
-        with patch.object(gpu,"current",return_value="amd"), \
+        with tempfile.TemporaryDirectory() as d, \
+             patch.object(gpu,"CONFIG",Path(d)/"gpu.json"), \
+             patch.object(gpu,"current",return_value="amd"), \
              patch.dict(os.environ,{**gpu.NVIDIA,"LM_PLASMA_GPU":"nvidia"}), \
              patch.object(os,"execvpe") as execute:
             gpu.launch("run", argv)
