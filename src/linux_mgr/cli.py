@@ -292,6 +292,8 @@ def build_parser() -> argparse.ArgumentParser:
     # gui
     gui = sub.add_parser("gui", help="启动 Kirigami 6 桌面管理界面")
     gui.add_argument("--tray", action="store_true", help="仅启动后台托盘")
+    gui.add_argument("--window", action="store_true", help="仅运行主窗口子进程（关闭即退出并释放 GPU 内存）")
+    gui.add_argument("--tab", default=None, help="启动后直接打开的页面名称")
     network = sub.add_parser("network", help="只读本机网络状态")
     network_status_parser = network.add_subparsers(dest="network_cmd", required=True).add_parser("status")
     network_status_parser.add_argument("--json", action="store_true", dest="json_flag")
@@ -694,7 +696,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "gui":
             from linux_mgr.ui.app import launch_gui
 
-            return launch_gui(hidden=args.tray)
+            return launch_gui(hidden=args.tray, initial_tab=args.tab, window_only=args.window)
 
         if args.command == "power":
             if args.power_cmd == "status":

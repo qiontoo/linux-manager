@@ -60,3 +60,38 @@ class TestSingleInstance(unittest.TestCase):
                     first.unlock()
                 if second.isLocked():
                     second.unlock()
+
+    def test_guard_tab_activation_and_ipc_message(self) -> None:
+        server_name = f"linux-mgr-ipc-{uuid.uuid4().hex}"
+        tabs: list[str | None] = []
+        with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen"):
+            app = QGuiApplication.instance() or QGuiApplication([])
+            guard = SingleInstanceGuard(server_name=server_name)
+            client = SingleInstanceGuard(server_name=server_name)
+            try:
+                self.assertTrue(
+                    guard.start_server(
+                        lambda tab=None: tabs.append(tab),
+                        parent=app,
+                        on_message=lambda raw: b'{"ok":true}' if raw == b"RESIDENT_GET" else None,
+                    )
+                )
+                self.assertTrue(client.try_activate_existing(timeout_ms=250, tab="Peripherals"))
+                app.processEvents()
+                self.assertEqual(tabs, ["Peripherals"])
+
+                from PyQt6.QtNetwork import QLocalSocket
+                sock = QLocalSocket()
+                sock.connectToServer(server_name)
+                self.assertTrue(sock.waitForConnected(250))
+                sock.write(b"RESIDENT_GET\n")
+                sock.waitForBytesWritten(250)
+                for _ in range(10):
+                    app.processEvents()
+                    if sock.bytesAvailable() > 0:
+                        break
+                    sock.waitForReadyRead(25)
+                self.assertEqual(bytes(sock.readAll()).strip(), b'{"ok":true}')
+                sock.disconnectFromServer()
+            finally:
+                guard.close()
