@@ -9,12 +9,14 @@ Kirigami.Page {
     property bool narrow: page.width < 760
     readonly property var snap: proxyBridge ? proxyBridge.proxyData : ({})
     readonly property var delays: proxyBridge ? proxyBridge.delays : ({})
+    readonly property var exitIp: proxyBridge ? proxyBridge.exitIp : ({})
     readonly property bool running: Boolean(snap.running)
     readonly property bool busy: proxyBridge ? proxyBridge.busy : false
     readonly property var groups: snap.groups || []
     readonly property color accent: Kirigami.Theme.highlightColor
     readonly property color ink: Kirigami.Theme.textColor
     property string selectedGroup: ""
+    property bool sortByDelay: false
 
     readonly property var currentGroupObj: {
         if (!groups.length) return null
@@ -22,6 +24,20 @@ Kirigami.Page {
             if (groups[i].name === selectedGroup) return groups[i]
         }
         return groups[0]
+    }
+
+    readonly property var displayedNodes: {
+        if (!currentGroupObj || !currentGroupObj.nodes) return []
+        var list = currentGroupObj.nodes.slice()
+        if (!sortByDelay) return list
+        list.sort(function(a, b) {
+            var da = nodeDelay(a)
+            var db = nodeDelay(b)
+            var va = (da === null || da === undefined || da < 0) ? 999999 : da
+            var vb = (db === null || db === undefined || db < 0) ? 999999 : db
+            return va - vb
+        })
+        return list
     }
 
     Component.onCompleted: {
@@ -198,6 +214,20 @@ Kirigami.Page {
                         onClicked: proxyBridge.updateSub()
                     }
 
+                    Controls.Button {
+                        visible: page.running
+                        text: "查出口 IP"
+                        icon.name: "network-server"
+                        enabled: !page.busy
+                        onClicked: proxyBridge.checkExitIp()
+                    }
+                    Controls.Switch {
+                        text: "每日自动更新订阅"
+                        checked: Boolean(snap.auto_update_enabled)
+                        enabled: !page.busy
+                        onToggled: proxyBridge.setAutoUpdate(checked)
+                    }
+
                     Item { width: 10; height: 1 }
 
                     PillOption {
@@ -225,6 +255,43 @@ Kirigami.Page {
                         onClicked: proxyBridge.setMode("direct")
                     }
                 }
+
+                // On-demand exit IP banner
+                Rectangle {
+                    visible: Boolean(page.exitIp && (page.exitIp.ip || page.exitIp.error))
+                    Layout.fillWidth: true
+                    implicitHeight: 38
+                    radius: 8
+                    color: Qt.alpha(page.exitIp && page.exitIp.ok ? "#2eb860" : "#e05252", 0.10)
+                    border.width: 1
+                    border.color: Qt.alpha(page.exitIp && page.exitIp.ok ? "#2eb860" : "#e05252", 0.28)
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 8
+                        Controls.Label {
+                            text: page.exitIp.ok ? ("出口 IP：" + page.exitIp.ip) : ("出口查询失败：" + (page.exitIp.error || ""))
+                            font.pixelSize: 12
+                            font.family: page.exitIp.ok ? "monospace" : undefined
+                            font.weight: Font.DemiBold
+                        }
+                        Controls.Label {
+                            visible: Boolean(page.exitIp.ok)
+                            text: [page.exitIp.country, page.exitIp.city, page.exitIp.org].filter(Boolean).join(" · ")
+                            font.pixelSize: 11
+                            opacity: 0.72
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                        Controls.Label {
+                            visible: Boolean(page.exitIp.checked_at)
+                            text: page.exitIp.checked_at || ""
+                            font.pixelSize: 10
+                            opacity: 0.55
+                        }
+                    }
+                }
             }
         }
 
@@ -238,13 +305,27 @@ Kirigami.Page {
 
                 RowLayout {
                     Layout.fillWidth: true
+                    spacing: 8
                     Kirigami.Heading { level: 3; text: "策略组与节点"; Layout.fillWidth: true }
+                    PillOption {
+                        text: page.sortByDelay ? "按延迟" : "默认顺序"
+                        tint: "#3daee9"
+                        checked: page.sortByDelay
+                        onClicked: page.sortByDelay = !page.sortByDelay
+                    }
                     Controls.Button {
                         visible: Boolean(page.currentGroupObj)
                         text: "测速当前组"
                         icon.name: "speedometer"
                         enabled: !page.busy
                         onClicked: proxyBridge.testGroupDelays(page.currentGroupObj.name)
+                    }
+                    Controls.Button {
+                        visible: Boolean(page.currentGroupObj)
+                        text: page.currentGroupObj && page.currentGroupObj.selectable ? "一键选最快" : "测出最快"
+                        highlighted: true
+                        enabled: !page.busy
+                        onClicked: proxyBridge.selectFastest(page.currentGroupObj.name)
                     }
                 }
 
@@ -273,7 +354,7 @@ Kirigami.Page {
                     rowSpacing: 8
 
                     Repeater {
-                        model: page.currentGroupObj ? (page.currentGroupObj.nodes || []) : []
+                        model: page.displayedNodes
                         delegate: Rectangle {
                             id: nodeCard
                             required property var modelData

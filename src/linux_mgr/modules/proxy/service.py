@@ -4,6 +4,7 @@ Zero background polling; callers query on demand when opening the UI or tray men
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import shutil
@@ -19,6 +20,8 @@ from linux_mgr.core.paths import config_root
 DEFAULT_UNIT = "mihomo.service"
 DEFAULT_CONTROLLER = "http://127.0.0.1:9090"
 DEFAULT_DELAY_URL = "https://www.gstatic.com/generate_204"
+SUB_TIMER_NAME = "mihomo-sub-update.timer"
+SUB_SERVICE_NAME = "mihomo-sub-update.service"
 VALID_MODES = ("rule", "global", "direct")
 MODE_LABELS_ZH = {"rule": "规则", "global": "全局", "direct": "直连"}
 
@@ -190,6 +193,7 @@ def proxy_status(
         "controller": cfg["controller"],
         "mixed_port": cfg["mixed_port"],
         "has_subscription": bool(cfg.get("subscription_url")),
+        "auto_update_enabled": auto_update_status().get("enabled", False),
         "mode": "",
         "mode_label": "未运行",
         "tun_enabled": False,
@@ -298,3 +302,172 @@ def update_subscription(*, api_fn: Callable[..., Any] = _api_request) -> Dict[st
     if errors and not updated:
         raise RuntimeError("；".join(errors))
     return {"updated": updated, "errors": errors, "message": script_msg}
+
+
+def fetch_exit_ip(*, timeout_s: float = 6.0) -> Dict[str, Any]:
+    """Query current egress IP/region on demand through the local mixed proxy."""
+    cfg = load_proxy_config()
+    proxy_url = f"http://127.0.0.1:{cfg['mixed_port']}"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+    )
+    endpoints = (
+        ("https://ipinfo.io/json", "ipinfo"),
+        ("http://ip-api.com/json/?lang=zh-CN", "ip-api"),
+    )
+    last_err = ""
+    for url, kind in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "linux-manager/1.0"})
+            with opener.open(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if kind == "ipinfo" and data.get("ip"):
+                return {
+                    "ok": True,
+                    "ip": str(data.get("ip", "")),
+                    "country": str(data.get("country", "")),
+                    "city": str(data.get("city", "")),
+                    "org": str(data.get("org", "")),
+                    "checked_at": time.strftime("%H:%M:%S"),
+                }
+            if kind == "ip-api" and data.get("query"):
+                return {
+                    "ok": True,
+                    "ip": str(data.get("query", "")),
+                    "country": str(data.get("country", "")),
+                    "city": str(data.get("city", "")),
+                    "org": str(data.get("isp", "") or data.get("org", "")),
+                    "checked_at": time.strftime("%H:%M:%S"),
+                }
+        except Exception as exc:
+            last_err = str(exc)
+    return {"ok": False, "ip": "", "country": "", "city": "", "org": "", "error": last_err or "查询失败"}
+
+
+def select_fastest_in_group(
+    group_name: str,
+    *,
+    timeout_ms: int = 3500,
+    api_fn: Callable[..., Any] = _api_request,
+) -> Dict[str, Any]:
+    """Measure all nodes in a group concurrently and select the fastest reachable one."""
+    st = proxy_status(include_proxies=True, api_fn=api_fn)
+    target = next((g for g in st.get("groups", []) if g.get("name") == group_name), None)
+    if not target:
+        raise ValueError(f"未找到策略组：{group_name}")
+    nodes = [n["name"] for n in target.get("nodes", []) if n.get("name")]
+    delays: Dict[str, int] = {}
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(nodes)))) as pool:
+        futures = {pool.submit(get_proxy_delay, n, timeout_ms=timeout_ms, api_fn=api_fn): n for n in nodes}
+        for fut in as_completed(futures):
+            node = futures[fut]
+            try:
+                res = fut.result()
+                delays[node] = int(res["delay"]) if res.get("ok") and res.get("delay") else -1
+            except Exception:
+                delays[node] = -1
+    valid = [(ms, name) for name, ms in delays.items() if ms > 0]
+    best_node = ""
+    best_delay: Optional[int] = None
+    switched = False
+    if valid:
+        best_delay, best_node = min(valid, key=lambda pair: pair[0])
+        if target.get("selectable"):
+            st = select_proxy(group_name, best_node, api_fn=api_fn)
+            switched = True
+    return {
+        "group": group_name,
+        "delays": delays,
+        "best_node": best_node,
+        "best_delay": best_delay,
+        "switched": switched,
+        "status": st,
+    }
+
+
+def _user_systemd_dir() -> Path:
+    return Path.home() / ".config" / "systemd" / "user"
+
+
+def auto_update_status() -> Dict[str, Any]:
+    unit_dir = _user_systemd_dir()
+    timer_path = unit_dir / SUB_TIMER_NAME
+    if not timer_path.is_file():
+        return {"installed": False, "enabled": False, "active": False}
+    try:
+        en = subprocess.run(
+            ["systemctl", "--user", "is-enabled", SUB_TIMER_NAME],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        ac = subprocess.run(
+            ["systemctl", "--user", "is-active", SUB_TIMER_NAME],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return {
+            "installed": True,
+            "enabled": en.stdout.strip() == "enabled",
+            "active": ac.stdout.strip() == "active",
+        }
+    except Exception:
+        return {"installed": True, "enabled": False, "active": False}
+
+
+def set_auto_update(enabled: bool) -> Dict[str, Any]:
+    unit_dir = _user_systemd_dir()
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    svc_path = unit_dir / SUB_SERVICE_NAME
+    timer_path = unit_dir / SUB_TIMER_NAME
+    updater = Path.home() / ".local" / "bin" / "mihomo-sub-update"
+    if enabled:
+        if not updater.is_file():
+            raise FileNotFoundError(f"未找到订阅更新脚本：{updater}")
+        svc_path.write_text(
+            f"""[Unit]
+Description=Update Mihomo subscription daily (managed by Linux管理)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={updater}
+""",
+            encoding="utf-8",
+        )
+        timer_path.write_text(
+            """[Unit]
+Description=Daily Mihomo subscription update timer
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""",
+            encoding="utf-8",
+        )
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=5)
+        res = subprocess.run(
+            ["systemctl", "--user", "enable", "--now", SUB_TIMER_NAME],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or "启用定时更新失败").strip())
+    elif timer_path.is_file():
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", SUB_TIMER_NAME],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    return auto_update_status()

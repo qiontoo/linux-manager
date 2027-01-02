@@ -12,10 +12,23 @@ from typing import Dict, List, Optional, Tuple
 CMD_BATTERY_READ = b"\x01\x08"
 CMD_ANC_WRITE = b"\x2b\x04"
 CMD_ANC_READ = b"\x2b\x2a"
+CMD_WEAR_STATE_READ = b"\x2b\x25"
+CMD_AUTO_PAUSE_WRITE = b"\x2b\x10"
+CMD_AUTO_PAUSE_READ = b"\x2b\x11"
+CMD_LOW_LATENCY = b"\x2b\x6c"
+CMD_SOUND_QUALITY_WRITE = b"\x2b\xa2"
+CMD_SOUND_QUALITY_READ = b"\x2b\xa3"
 CMD_DUAL_CONNECT_ENABLED_WRITE = b"\x2b\x2e"
 CMD_DUAL_CONNECT_ENABLED_READ = b"\x2b\x2f"
 CMD_DUAL_CONNECT_ENUMERATE = b"\x2b\x31"
 CMD_DUAL_CONNECT_EXECUTE = b"\x2b\x33"
+
+QUALITY_MODES: Dict[int, str] = {0: "connectivity", 1: "quality"}
+QUALITY_MODE_TO_CODE: Dict[str, int] = {v: k for k, v in QUALITY_MODES.items()}
+QUALITY_MODE_LABELS_ZH: Dict[str, str] = {
+    "connectivity": "连接稳定优先",
+    "quality": "音质优先",
+}
 
 DC_EXEC_CONNECT = 1
 DC_EXEC_DISCONNECT = 2
@@ -258,3 +271,39 @@ class FreeBudsClient:
         cleaned = mac_hex.replace(":", "").replace("-", "").strip()
         cmd = DC_EXEC_CONNECT if connect else DC_EXEC_DISCONNECT
         self._sock.sendall(build_frame(CMD_DUAL_CONNECT_EXECUTE, [(cmd, bytes.fromhex(cleaned))]))
+
+    def read_wear_state(self) -> Dict[str, bool]:
+        resp = self.request(CMD_WEAR_STATE_READ, [(1, b""), (2, b"")])
+        left = resp.find_param(1)
+        right = resp.find_param(2)
+        left_in = bool(len(left) == 1 and left[0] == 1)
+        right_in = bool(len(right) == 1 and right[0] == 1)
+        return {"left_in_ear": left_in, "right_in_ear": right_in, "in_ear": left_in or right_in}
+
+    def read_auto_pause(self) -> bool:
+        resp = self.request(CMD_AUTO_PAUSE_READ, [(1, b"")])
+        p1 = resp.find_param(1)
+        return bool(len(p1) == 1 and p1[0] == 1)
+
+    def set_auto_pause(self, enabled: bool) -> None:
+        self.request(CMD_AUTO_PAUSE_WRITE, [(1, 1 if enabled else 0)])
+
+    def read_low_latency(self) -> bool:
+        resp = self.request(CMD_LOW_LATENCY, [(2, b"")])
+        p2 = resp.find_param(2)
+        return bool(len(p2) == 1 and p2[0] == 1)
+
+    def set_low_latency(self, enabled: bool) -> None:
+        self.request(CMD_LOW_LATENCY, [(1, b"\x01" if enabled else b"\x00")])
+
+    def read_sound_quality(self) -> Dict[str, str]:
+        resp = self.request(CMD_SOUND_QUALITY_READ, [(1, b"")])
+        p2 = resp.find_param(2)
+        code = p2[0] if len(p2) == 1 else 0
+        mode = QUALITY_MODES.get(code, "connectivity")
+        return {"mode": mode, "mode_label": QUALITY_MODE_LABELS_ZH.get(mode, mode)}
+
+    def set_sound_quality(self, mode: str) -> None:
+        if mode not in QUALITY_MODE_TO_CODE:
+            raise ValueError(f"不支持的音质偏好：{mode}，可选：connectivity / quality")
+        self.request(CMD_SOUND_QUALITY_WRITE, [(1, QUALITY_MODE_TO_CODE[mode])])

@@ -13,6 +13,8 @@ Kirigami.Page {
     readonly property bool busy: earbudsBridge ? earbudsBridge.busy : false
     readonly property var bat: snap.battery || ({})
     readonly property var anc: snap.anc || ({})
+    readonly property var wear: snap.wear || ({ left_in_ear: false, right_in_ear: false, in_ear: false })
+    readonly property var sqp: snap.sound_quality || ({ mode: "connectivity", mode_label: "连接稳定优先" })
     readonly property var dc: snap.dual_connect || ({ enabled: false, devices: [] })
     readonly property color accent: Kirigami.Theme.highlightColor
     readonly property color ink: Kirigami.Theme.textColor
@@ -164,6 +166,15 @@ Kirigami.Page {
                                 dotColor: "#3daee9"
                                 pillText: "自动重连已信任"
                             }
+                            StatusPill {
+                                visible: page.sppOk
+                                tinted: page.wear.in_ear
+                                dotColor: page.wear.in_ear ? "#2eb860" : "#8a8f98"
+                                pillText: (page.wear.left_in_ear && page.wear.right_in_ear) ? "双耳佩戴中"
+                                    : page.wear.left_in_ear ? "左耳佩戴中"
+                                    : page.wear.right_in_ear ? "右耳佩戴中"
+                                    : "离耳"
+                            }
                         }
                         Controls.Label {
                             opacity: 0.65
@@ -273,6 +284,66 @@ Kirigami.Page {
                                 checked: page.anc.level === modelData.id
                                 enabled: !page.busy
                                 onClicked: earbudsBridge.setAncLevel(modelData.id)
+                            }
+                        }
+                    }
+
+                    Kirigami.Separator { Layout.fillWidth: true }
+
+                    Controls.Label { text: "音质偏好"; opacity: 0.72; font.pixelSize: 12; font.weight: Font.Medium }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Repeater {
+                            model: snap.quality_modes || []
+                            delegate: PillOption {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                text: modelData.label
+                                tint: "#3daee9"
+                                checked: page.sqp.mode === modelData.id
+                                enabled: !page.busy
+                                onClicked: earbudsBridge.setSoundQuality(modelData.id)
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 46
+                        radius: 10
+                        color: Qt.alpha(page.ink, snap.auto_pause ? 0.06 : 0.03)
+                        border.width: 1
+                        border.color: snap.auto_pause ? Qt.alpha(page.accent, 0.28) : Qt.alpha(page.ink, 0.08)
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 10
+                            Controls.Label { Layout.fillWidth: true; text: "摘下自动暂停播放"; font.pixelSize: 12 }
+                            Controls.Switch {
+                                checked: Boolean(snap.auto_pause)
+                                enabled: !page.busy
+                                onToggled: earbudsBridge.setAutoPause(checked)
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 46
+                        radius: 10
+                        color: Qt.alpha(page.ink, snap.low_latency ? 0.06 : 0.03)
+                        border.width: 1
+                        border.color: snap.low_latency ? Qt.alpha("#e08a1e", 0.32) : Qt.alpha(page.ink, 0.08)
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 10
+                            Controls.Label { Layout.fillWidth: true; text: "低延迟游戏模式"; font.pixelSize: 12 }
+                            Controls.Switch {
+                                checked: Boolean(snap.low_latency)
+                                enabled: !page.busy
+                                onToggled: earbudsBridge.setLowLatency(checked)
                             }
                         }
                     }

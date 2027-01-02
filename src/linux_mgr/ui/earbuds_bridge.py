@@ -11,8 +11,11 @@ from linux_mgr.modules.earbuds.service import (
     earbuds_status,
     set_anc_level,
     set_anc_mode,
+    set_auto_pause,
     set_dual_connect_device,
     set_dual_connect_enabled,
+    set_low_latency,
+    set_sound_quality,
 )
 
 
@@ -97,3 +100,20 @@ class EarbudsBridge(QObject):
     @pyqtSlot()
     def disconnectBt(self) -> None:
         self._run_async(lambda: (bt_disconnect(), "info", "已断开蓝牙耳机"))
+
+    @pyqtSlot(bool)
+    def setAutoPause(self, enabled: bool) -> None:
+        self._run_async(
+            lambda: (set_auto_pause(enabled), "info", "已开启摘下自动暂停" if enabled else "已关闭摘下自动暂停")
+        )
+
+    @pyqtSlot(bool)
+    def setLowLatency(self, enabled: bool) -> None:
+        self._run_async(
+            lambda: (set_low_latency(enabled), "info", "已开启低延迟游戏模式" if enabled else "已关闭低延迟游戏模式")
+        )
+
+    @pyqtSlot(str)
+    def setSoundQuality(self, mode: str) -> None:
+        label = "音质优先" if mode == "quality" else "连接稳定优先"
+        self._run_async(lambda: (set_sound_quality(mode), "info", f"已切换为{label}"))

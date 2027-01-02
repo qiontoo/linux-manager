@@ -77,6 +77,37 @@ class TestEarbudsProtocolAndService(unittest.TestCase):
         client.set_anc("cancellation", "ultra")
         self.assertEqual(sent[0], (protocol.CMD_ANC_WRITE, [(1, b"\x01\x02")]))
 
+    def test_extra_earbuds_commands_byte_format(self) -> None:
+        client = protocol.FreeBudsClient("00:00:00:00:00:00")
+        sent: list[tuple[bytes, list[tuple[int, bytes | int]]]] = []
+
+        def fake_request(cmd: bytes, params: list[tuple[int, bytes | int]], *, expect_cmd: bytes | None = None):
+            sent.append((cmd, params))
+            if cmd == protocol.CMD_WEAR_STATE_READ:
+                return protocol.SppFrame(cmd, {1: b"\x01", 2: b"\x00"})
+            if cmd == protocol.CMD_AUTO_PAUSE_READ:
+                return protocol.SppFrame(cmd, {1: b"\x01"})
+            if cmd == protocol.CMD_LOW_LATENCY:
+                return protocol.SppFrame(cmd, {2: b"\x01"})
+            if cmd == protocol.CMD_SOUND_QUALITY_READ:
+                return protocol.SppFrame(cmd, {2: b"\x01"})
+            return protocol.SppFrame(cmd, {127: b"\x00"})
+
+        client.request = fake_request  # type: ignore[method-assign]
+        self.assertEqual(client.read_wear_state(), {"left_in_ear": True, "right_in_ear": False, "in_ear": True})
+        self.assertTrue(client.read_auto_pause())
+        self.assertTrue(client.read_low_latency())
+        self.assertEqual(client.read_sound_quality()["mode"], "quality")
+        sent.clear()
+        client.set_auto_pause(False)
+        client.set_low_latency(True)
+        client.set_sound_quality("connectivity")
+        self.assertEqual(sent[0], (protocol.CMD_AUTO_PAUSE_WRITE, [(1, 0)]))
+        self.assertEqual(sent[1], (protocol.CMD_LOW_LATENCY, [(1, b"\x01")]))
+        self.assertEqual(sent[2], (protocol.CMD_SOUND_QUALITY_WRITE, [(1, 0)]))
+        with self.assertRaises(ValueError):
+            client.set_sound_quality("invalid")
+
     def test_earbuds_status_disconnected_and_connected(self) -> None:
         off = service.earbuds_status(
             client_factory=_FakeEarbudsClient,
@@ -141,6 +172,18 @@ if QObject is not None:
         def disconnectBt(self) -> None:
             pass
 
+        @pyqtSlot(bool)
+        def setAutoPause(self, enabled: bool) -> None:
+            pass
+
+        @pyqtSlot(bool)
+        def setLowLatency(self, enabled: bool) -> None:
+            pass
+
+        @pyqtSlot(str)
+        def setSoundQuality(self, mode: str) -> None:
+            pass
+
 
     class TestEarbudsGui(unittest.TestCase):
         def test_earbuds_page_loads_desktop_and_narrow(self) -> None:
@@ -154,6 +197,11 @@ if QObject is not None:
                     "spp_ok": True,
                     "battery": {"left": 35, "right": 37, "case": 86},
                     "anc": {"mode": "cancellation", "mode_label": "降噪", "level": "dynamic", "level_label": "动态"},
+                    "wear": {"left_in_ear": True, "right_in_ear": True, "in_ear": True},
+                    "auto_pause": True,
+                    "low_latency": False,
+                    "sound_quality": {"mode": "connectivity", "mode_label": "连接稳定优先"},
+                    "quality_modes": [{"id": "connectivity", "label": "连接稳定优先"}, {"id": "quality", "label": "音质优先"}],
                     "dual_connect": {
                         "enabled": True,
                         "devices": [{"mac": "1D42DDC63DF8", "name": "dragon-linux", "connected": True}],

@@ -562,6 +562,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_px_upd = proxy_sub.add_parser("update", help="刷新代理订阅或 HTTP Provider")
     p_px_upd.add_argument("--json", action="store_true", dest="json_flag")
 
+    p_px_fast = proxy_sub.add_parser("fastest", help="并发测速策略组并自动切换最快节点")
+    p_px_fast.add_argument("group")
+    p_px_fast.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_px_ip = proxy_sub.add_parser("exit-ip", help="经由本地代理查询当前出口 IP 与地区")
+    p_px_ip.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_px_auto = proxy_sub.add_parser("auto-update", help="开关每日自动更新订阅定时器")
+    p_px_auto.add_argument("state", choices=("status", "on", "off"))
+    p_px_auto.add_argument("--json", action="store_true", dest="json_flag")
+
     # earbuds (HUAWEI FreeBuds 6i)
     p_eb = sub.add_parser("earbuds", help="华为 FreeBuds 6i 耳机电量、降噪与双设备连接")
     eb_sub = p_eb.add_subparsers(dest="earbuds_cmd", required=True)
@@ -577,6 +588,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_eb_dc = eb_sub.add_parser("dual-connect", help="开关双设备连接")
     p_eb_dc.add_argument("state", choices=("on", "off"))
     p_eb_dc.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_eb_ap = eb_sub.add_parser("auto-pause", help="开关摘下自动暂停")
+    p_eb_ap.add_argument("state", choices=("on", "off"))
+    p_eb_ap.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_eb_ll = eb_sub.add_parser("low-latency", help="开关低延迟游戏模式")
+    p_eb_ll.add_argument("state", choices=("on", "off"))
+    p_eb_ll.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_eb_q = eb_sub.add_parser("quality", help="切换音质偏好")
+    p_eb_q.add_argument("mode", choices=("connectivity", "quality"))
+    p_eb_q.add_argument("--json", action="store_true", dest="json_flag")
 
     for act_name, act_help in [("connect", "通过蓝牙连接耳机"), ("disconnect", "断开蓝牙耳机")]:
         p_eb_act = eb_sub.add_parser(act_name, help=act_help)
@@ -643,10 +666,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "proxy":
             from linux_mgr.modules.proxy.service import (
+                auto_update_status,
+                fetch_exit_ip,
                 get_proxy_delay,
                 proxy_service_action,
                 proxy_status,
+                select_fastest_in_group,
                 select_proxy,
+                set_auto_update,
                 set_proxy_mode,
                 update_subscription,
             )
@@ -676,6 +703,18 @@ def main(argv: list[str] | None = None) -> int:
             if args.proxy_cmd == "update":
                 _emit(update_subscription(), as_json)
                 return 0
+            if args.proxy_cmd == "fastest":
+                _emit(select_fastest_in_group(args.group), as_json)
+                return 0
+            if args.proxy_cmd == "exit-ip":
+                _emit(fetch_exit_ip(), as_json)
+                return 0
+            if args.proxy_cmd == "auto-update":
+                if args.state == "status":
+                    _emit(auto_update_status(), as_json)
+                else:
+                    _emit(set_auto_update(args.state == "on"), as_json)
+                return 0
 
         if args.command == "earbuds":
             from linux_mgr.modules.earbuds.service import (
@@ -683,7 +722,10 @@ def main(argv: list[str] | None = None) -> int:
                 bt_disconnect,
                 earbuds_status,
                 set_anc_mode,
+                set_auto_pause,
                 set_dual_connect_enabled,
+                set_low_latency,
+                set_sound_quality,
             )
 
             if args.earbuds_cmd == "status":
@@ -705,6 +747,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.earbuds_cmd == "dual-connect":
                 _emit(set_dual_connect_enabled(args.state == "on"), as_json)
+                return 0
+            if args.earbuds_cmd == "auto-pause":
+                _emit(set_auto_pause(args.state == "on"), as_json)
+                return 0
+            if args.earbuds_cmd == "low-latency":
+                _emit(set_low_latency(args.state == "on"), as_json)
+                return 0
+            if args.earbuds_cmd == "quality":
+                _emit(set_sound_quality(args.mode), as_json)
                 return 0
             if args.earbuds_cmd == "connect":
                 _emit(bt_connect(), as_json)

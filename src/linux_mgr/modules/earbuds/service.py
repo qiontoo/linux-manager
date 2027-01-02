@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Optional
 
 from linux_mgr.core.paths import config_root
 
-from .protocol import ANC_LEVEL_LABELS_ZH, ANC_MODE_LABELS_ZH, FreeBudsClient
+from .protocol import ANC_LEVEL_LABELS_ZH, ANC_MODE_LABELS_ZH, QUALITY_MODE_LABELS_ZH, FreeBudsClient
 
 DEFAULT_MAC = "30:96:10:17:41:45"
 _BT_LOCK = threading.Lock()
@@ -73,9 +73,14 @@ def _base_status(cfg: Dict[str, Any], bt: Dict[str, Any]) -> Dict[str, Any]:
         "error": "",
         "battery": {},
         "anc": {},
+        "wear": {"left_in_ear": False, "right_in_ear": False, "in_ear": False},
+        "auto_pause": False,
+        "low_latency": False,
+        "sound_quality": {"mode": "connectivity", "mode_label": "连接稳定优先"},
         "dual_connect": {"enabled": False, "devices": []},
         "anc_modes": [{"id": k, "label": v} for k, v in ANC_MODE_LABELS_ZH.items()],
         "anc_levels": [{"id": k, "label": v} for k, v in ANC_LEVEL_LABELS_ZH.items()],
+        "quality_modes": [{"id": k, "label": v} for k, v in QUALITY_MODE_LABELS_ZH.items()],
         "updated_at": time.strftime("%H:%M:%S"),
     }
 
@@ -83,6 +88,18 @@ def _base_status(cfg: Dict[str, Any], bt: Dict[str, Any]) -> Dict[str, Any]:
 def _populate_from_client(out: Dict[str, Any], client: FreeBudsClient) -> Dict[str, Any]:
     out["battery"] = client.read_battery()
     out["anc"] = client.read_anc()
+    for key, reader in (
+        ("wear", "read_wear_state"),
+        ("auto_pause", "read_auto_pause"),
+        ("low_latency", "read_low_latency"),
+        ("sound_quality", "read_sound_quality"),
+    ):
+        fn = getattr(client, reader, None)
+        if callable(fn):
+            try:
+                out[key] = fn()
+            except Exception:
+                pass
     out["dual_connect"] = client.read_dual_connect()
     out["spp_ok"] = True
     out["connected"] = True
@@ -173,6 +190,46 @@ def set_dual_connect_device(
     return _with_single_session(
         lambda client: client.dual_connect_action(mac_hex, connect),
         post_delay_s=0.5,
+        client_factory=client_factory,
+        bt_info_fn=bt_info_fn,
+    )
+
+
+def set_auto_pause(
+    enabled: bool,
+    *,
+    client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
+) -> Dict[str, Any]:
+    return _with_single_session(
+        lambda client: client.set_auto_pause(enabled),
+        client_factory=client_factory,
+        bt_info_fn=bt_info_fn,
+    )
+
+
+def set_low_latency(
+    enabled: bool,
+    *,
+    client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
+) -> Dict[str, Any]:
+    return _with_single_session(
+        lambda client: client.set_low_latency(enabled),
+        post_delay_s=0.6,
+        client_factory=client_factory,
+        bt_info_fn=bt_info_fn,
+    )
+
+
+def set_sound_quality(
+    mode: str,
+    *,
+    client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
+) -> Dict[str, Any]:
+    return _with_single_session(
+        lambda client: client.set_sound_quality(mode),
         client_factory=client_factory,
         bt_info_fn=bt_info_fn,
     )

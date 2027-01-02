@@ -86,6 +86,42 @@ class TestProxyService(unittest.TestCase):
                 self.assertEqual(len(put_calls), 1)
                 self.assertIn("%E4%BB%A3%E7%90%86", put_calls[0][1])
 
+    def test_select_fastest_picks_lowest_positive_delay(self) -> None:
+        selected: list[tuple[str, str]] = []
+
+        def fake_api(method: str, endpoint: str, payload: Any = None, timeout_s: float = 4.0, cfg: Any = None) -> Any:
+            if endpoint == "/configs":
+                return {"mode": "rule", "mixed-port": 7890, "tun": {"enable": True}}
+            if endpoint == "/version":
+                return {"version": "v1.19.36"}
+            if endpoint == "/proxies":
+                return {
+                    "proxies": {
+                        "PROXY": {"type": "Selector", "all": ["A", "B", "C"], "now": "A"},
+                        "A": {"type": "Vless"},
+                        "B": {"type": "Vless"},
+                        "C": {"type": "Vless"},
+                    }
+                }
+            if method == "GET" and endpoint.startswith("/proxies/A/delay"):
+                return {"delay": 240}
+            if method == "GET" and endpoint.startswith("/proxies/B/delay"):
+                return {"delay": 75}
+            if method == "GET" and endpoint.startswith("/proxies/C/delay"):
+                raise TimeoutError("timeout")
+            if method == "PUT":
+                selected.append((endpoint, payload["name"]))
+                return {}
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(service, "config_root", return_value=Path(tmp)):
+                res = service.select_fastest_in_group("PROXY", api_fn=fake_api)
+                self.assertEqual(res["best_node"], "B")
+                self.assertEqual(res["best_delay"], 75)
+                self.assertTrue(res["switched"])
+                self.assertEqual(selected, [("/proxies/PROXY", "B")])
+
 
 if QObject is not None:
 
@@ -93,6 +129,7 @@ if QObject is not None:
         dataChanged = pyqtSignal()
         busyChanged = pyqtSignal()
         delaysChanged = pyqtSignal()
+        exitIpChanged = pyqtSignal()
 
         def __init__(self, data: dict[str, Any]) -> None:
             super().__init__()
@@ -105,6 +142,10 @@ if QObject is not None:
         @pyqtProperty("QVariantMap", notify=delaysChanged)
         def delays(self) -> dict[str, Any]:
             return {"JP-01": 65}
+
+        @pyqtProperty("QVariantMap", notify=exitIpChanged)
+        def exitIp(self) -> dict[str, Any]:
+            return {"ok": True, "ip": "1.2.3.4", "country": "US", "city": "LA", "checked_at": "21:20:00"}
 
         @pyqtProperty(bool, notify=busyChanged)
         def busy(self) -> bool:
@@ -136,6 +177,18 @@ if QObject is not None:
 
         @pyqtSlot()
         def updateSub(self) -> None:
+            pass
+
+        @pyqtSlot(str)
+        def selectFastest(self, group_name: str) -> None:
+            pass
+
+        @pyqtSlot()
+        def checkExitIp(self) -> None:
+            pass
+
+        @pyqtSlot(bool)
+        def setAutoUpdate(self, enabled: bool) -> None:
             pass
 
 

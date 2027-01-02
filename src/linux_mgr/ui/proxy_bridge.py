@@ -6,10 +6,13 @@ from typing import Any
 from PyQt6.QtCore import QObject, pyqtProperty, pyqtSignal, pyqtSlot
 
 from linux_mgr.modules.proxy.service import (
+    fetch_exit_ip,
     get_proxy_delay,
     proxy_service_action,
     proxy_status,
+    select_fastest_in_group,
     select_proxy,
+    set_auto_update,
     set_proxy_mode,
     update_subscription,
 )
@@ -19,17 +22,21 @@ class ProxyBridge(QObject):
     dataChanged = pyqtSignal()
     busyChanged = pyqtSignal()
     delaysChanged = pyqtSignal()
+    exitIpChanged = pyqtSignal()
     toastMessage = pyqtSignal(str, str)
     _ready = pyqtSignal(object, str, str)
     _delayReady = pyqtSignal(str, object)
+    _exitIpReady = pyqtSignal(object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._data: dict[str, Any] = {}
         self._delays: dict[str, Any] = {}
+        self._exit_ip: dict[str, Any] = {}
         self._busy = False
         self._ready.connect(self._finish)
         self._delayReady.connect(self._on_delay)
+        self._exitIpReady.connect(self._on_exit_ip)
 
     @pyqtProperty("QVariantMap", notify=dataChanged)
     def proxyData(self) -> dict[str, Any]:
@@ -38,6 +45,21 @@ class ProxyBridge(QObject):
     @pyqtProperty("QVariantMap", notify=delaysChanged)
     def delays(self) -> dict[str, Any]:
         return self._delays
+
+    @pyqtProperty("QVariantMap", notify=exitIpChanged)
+    def exitIp(self) -> dict[str, Any]:
+        return self._exit_ip
+
+    @pyqtSlot(object)
+    def _on_exit_ip(self, data: Any) -> None:
+        if isinstance(data, dict):
+            self._exit_ip = data
+            self.exitIpChanged.emit()
+            if data.get("ok"):
+                loc = " ".join(x for x in (data.get("country"), data.get("city")) if x)
+                self.toastMessage.emit("info", f"当前出口：{data['ip']}" + (f"（{loc}）" if loc else ""))
+            else:
+                self.toastMessage.emit("error", f"出口 IP 查询失败：{data.get('error', '')}")
 
     @pyqtProperty(bool, notify=busyChanged)
     def busy(self) -> bool:
@@ -144,5 +166,42 @@ class ProxyBridge(QObject):
             if res.get("errors"):
                 return status, "error", f"{note}（部分失败：{'；'.join(res['errors'])}）"
             return status, "info", note
+
+        self._run_async(task)
+
+    @pyqtSlot(str)
+    def selectFastest(self, group_name: str) -> None:
+        def task():
+            res = select_fastest_in_group(group_name)
+            for node, ms in (res.get("delays") or {}).items():
+                try:
+                    self._delayReady.emit(node, ms)
+                except RuntimeError:
+                    break
+            if res.get("best_node"):
+                verb = "已切换至最快节点" if res.get("switched") else "当前组最快节点"
+                return res["status"], "info", f"{verb}：{res['best_node']}（{res['best_delay']} ms）"
+            return res["status"], "error", "该组没有可用节点（全部超时）"
+
+        self._run_async(task)
+
+    @pyqtSlot()
+    def checkExitIp(self) -> None:
+        def worker() -> None:
+            res = fetch_exit_ip()
+            try:
+                self._exitIpReady.emit(res)
+            except RuntimeError:
+                return
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(bool)
+    def setAutoUpdate(self, enabled: bool) -> None:
+        def task():
+            st = set_auto_update(enabled)
+            data = dict(self._data)
+            data["auto_update_enabled"] = bool(st.get("enabled"))
+            return data, "info", "已开启每日自动更新订阅" if st.get("enabled") else "已关闭自动更新订阅"
 
         self._run_async(task)
