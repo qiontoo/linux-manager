@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import patch
 
 try:
+    from PyQt6.QtCore import QLockFile
     from PyQt6.QtGui import QGuiApplication
     from linux_mgr.ui.app import SingleInstanceGuard
 except ModuleNotFoundError as error:
@@ -39,3 +42,21 @@ class TestSingleInstance(unittest.TestCase):
                 self.assertTrue(tertiary.start_server(lambda: None, parent=app))
             finally:
                 tertiary.close()
+
+    def test_lock_file_held_for_lifetime_blocks_second_holder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = str(Path(tmp) / "linux-manager.lock")
+            first = QLockFile(lock_path)
+            first.setStaleLockTime(0)
+            second = QLockFile(lock_path)
+            second.setStaleLockTime(0)
+            try:
+                self.assertTrue(first.tryLock(100))
+                self.assertFalse(second.tryLock(100))
+                first.unlock()
+                self.assertTrue(second.tryLock(100))
+            finally:
+                if first.isLocked():
+                    first.unlock()
+                if second.isLocked():
+                    second.unlock()

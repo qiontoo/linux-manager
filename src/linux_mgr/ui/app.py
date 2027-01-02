@@ -79,11 +79,14 @@ def launch_gui(hidden: bool = False) -> int:
     os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "org.kde.desktop")
     app = QApplication(sys.argv)
     guard = SingleInstanceGuard()
-    runtime = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation)
+    runtime = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.RuntimeLocation) or str(Path.home() / ".cache")
     lock = QLockFile(str(Path(runtime) / "linux-manager.lock"))
-    if not lock.tryLock(2000):
-        return 1
-    if guard.try_activate_existing(hidden=hidden):
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(500):
+        guard.try_activate_existing(timeout_ms=1000, hidden=hidden)
+        return 0
+    if guard.try_activate_existing(timeout_ms=1000, hidden=hidden):
+        lock.unlock()
         return 0
     app.setApplicationName("linux-manager")
     app.setApplicationDisplayName("Linux管理")
@@ -132,9 +135,10 @@ def launch_gui(hidden: bool = False) -> int:
 
     resident = Resident(app, icon, bridge, activate)
     if not guard.start_server(activate, parent=app):
+        lock.unlock()
         return 1
-    lock.unlock()
     app.aboutToQuit.connect(guard.close)
+    app.aboutToQuit.connect(lock.unlock)
     app.aboutToQuit.connect(bridge.shutdown)
     if not hidden:
         activate()
