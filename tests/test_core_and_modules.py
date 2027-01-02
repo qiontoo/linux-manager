@@ -21,7 +21,7 @@ from linux_mgr.modules.power.sensors import (
     read_igpu_metrics,
     read_memory_metrics,
 )
-from linux_mgr.modules.scripts.service import list_items, register_item, remove_item
+from linux_mgr.modules.scripts.service import list_items, register_item, remove_item, run_item
 from linux_mgr.modules.services.service import control_service, register_service, remove_service
 from linux_mgr.modules.apps.service import (
     discover_unmanaged_apps,
@@ -114,6 +114,28 @@ class TestCoreAndModules(unittest.TestCase):
         remove_item("demo-script")
         after_rm = len(list_items(include_systemd_status=False))
         self.assertEqual(after_rm, before)
+
+    def test_run_script_item(self) -> None:
+        ensure_initialized()
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "hello.sh"
+            script.write_text("#!/usr/bin/env bash\necho hi-from-script\n")
+            script.chmod(0o755)
+            register_item(
+                item_id="demo-run",
+                name="Demo Run",
+                kind="script",
+                path=str(script),
+                group="系统工具",
+            )
+            try:
+                res = run_item("demo-run")
+                self.assertEqual(res["returncode"], 0)
+                self.assertIn("hi-from-script", res["stdout"])
+            finally:
+                remove_item("demo-run")
+        with self.assertRaises(KeyError):
+            run_item("missing-item")
 
     def test_services_registry_and_dry_run(self) -> None:
         ensure_initialized()

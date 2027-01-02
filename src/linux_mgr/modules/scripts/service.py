@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +145,34 @@ def read_item_logs(item_id: str, lines: int = 80) -> dict[str, Any]:
         "scope": scope,
         "returncode": proc.returncode,
         "logs": output,
+    }
+
+
+def run_item(item_id: str, timeout: float = 300.0) -> dict[str, Any]:
+    item = get_item(item_id)
+    if item.get("kind") != "script":
+        raise ValueError(f"Only kind=script items can be run: {item_id}")
+    path = Path(str(item["path"])).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"File does not exist: {path}")
+    if not os.access(path, os.X_OK):
+        raise PermissionError(f"File is not executable: {path}")
+    started = time.monotonic()
+    proc = subprocess.run(
+        [str(path)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        cwd=str(path.parent),
+    )
+    return {
+        "id": item_id,
+        "path": str(path),
+        "returncode": proc.returncode,
+        "stdout": (proc.stdout or "").strip(),
+        "stderr": (proc.stderr or "").strip(),
+        "duration": round(time.monotonic() - started, 2),
     }
 
 

@@ -358,6 +358,12 @@ Kirigami.Page {
                         Layout.fillWidth: true
                         spacing: 8
                         Controls.Button {
+                            text: "运行"
+                            icon.name: "media-playback-start"
+                            enabled: page.selectedItem !== null && page.selectedItem.kind === "script" && page.selectedItem.exists
+                            onClicked: managerBridge.runScript(page.selectedItem.id)
+                        }
+                        Controls.Button {
                             text: "文件内容"
                             highlighted: page.detailTab === 0
                             onClicked: page.detailTab = 0

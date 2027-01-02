@@ -26,6 +26,7 @@ from linux_mgr.modules.scripts.service import (
     list_items as list_script_items,
     read_item_content,
     read_item_logs,
+    run_item as run_script_item,
 )
 from linux_mgr.modules.services.service import (
     control_service,
@@ -67,6 +68,7 @@ class ManagerBridge(QObject):
     _powerPayloadReady = pyqtSignal(object)
     _scriptsPayloadReady = pyqtSignal(object)
     _detailReady = pyqtSignal(str, str, str)  # (item_id, content, logs)
+    _scriptRunFinished = pyqtSignal(str, str)  # (level, message)
     _servicesPayloadReady = pyqtSignal(object)
     _serviceDetailReady = pyqtSignal(str, object, str)  # (unit_key, detail, logs)
     _appsPayloadReady = pyqtSignal(object)
@@ -135,6 +137,7 @@ class ManagerBridge(QObject):
         self._powerPayloadReady.connect(self._on_power_ready)
         self._scriptsPayloadReady.connect(self._on_scripts_ready)
         self._detailReady.connect(self._on_detail_ready)
+        self._scriptRunFinished.connect(self._on_script_run_finished)
         self._servicesPayloadReady.connect(self._on_services_ready)
         self._serviceDetailReady.connect(self._on_service_detail_ready)
         self._appsPayloadReady.connect(self._on_apps_ready)
@@ -345,6 +348,31 @@ class ManagerBridge(QObject):
         self.toastMessage.emit(level, message)
         if should_refresh and self._timer.isActive():
             self.refreshPower()
+
+    @pyqtSlot(str)
+    def runScript(self, item_id: str) -> None:
+        if not item_id:
+            return
+
+        def worker() -> None:
+            try:
+                res = run_script_item(item_id)
+                if res["returncode"] == 0:
+                    self._scriptRunFinished.emit("info", f"已运行 {item_id}（{res['duration']}s）")
+                    return
+                lines = (res["stderr"] or res["stdout"] or "").splitlines()
+                detail = lines[-1] if lines else f"退出码 {res['returncode']}"
+                self._scriptRunFinished.emit("error", f"{item_id} 运行失败: {detail}")
+            except Exception as exc:
+                self._scriptRunFinished.emit("error", f"运行 {item_id} 失败: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(str, str)
+    def _on_script_run_finished(self, level: str, message: str) -> None:
+        self.toastMessage.emit(level, message)
+        if self._selected_id:
+            self.selectScript(self._selected_id)
 
     @pyqtSlot(result="QVariantList")
     def gpuChoices(self):
