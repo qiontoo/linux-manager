@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+import os
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from linux_mgr.modules.earbuds import protocol, service
+
+try:
+    from PyQt6.QtCore import QObject, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+    from PyQt6.QtGui import QGuiApplication
+    from PyQt6.QtQuick import QQuickView
+except ModuleNotFoundError as error:
+    if not error.name.startswith("PyQt6"):
+        raise
+    QObject = None
+
+
+class _FakeEarbudsClient:
+    def __init__(self, mac: str) -> None:
+        self.mac = mac
+        self.mode = "cancellation"
+        self.level = "dynamic"
+        self.dc_enabled = True
+
+    def __enter__(self) -> "_FakeEarbudsClient":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        pass
+
+    def read_battery(self) -> dict[str, Any]:
+        return {"global": 35, "left": 35, "right": 37, "case": 86, "charging": False}
+
+    def read_anc(self) -> dict[str, str]:
+        return {"mode": self.mode, "mode_label": protocol.ANC_MODE_LABELS_ZH[self.mode], "level": self.level, "level_label": protocol.ANC_LEVEL_LABELS_ZH.get(self.level, "")}
+
+    def read_dual_connect(self) -> dict[str, Any]:
+        return {"enabled": self.dc_enabled, "devices": [{"mac": "1D42DDC63DF8", "name": "dragon-linux", "connected": True, "preferred": True}]}
+
+    def set_anc(self, mode: str, level: str | None = None) -> dict[str, str]:
+        self.mode = mode
+        if level:
+            self.level = level
+        return self.read_anc()
+
+
+class TestEarbudsProtocolAndService(unittest.TestCase):
+    def test_spp_frame_build_and_parse(self) -> None:
+        raw = protocol.build_frame(protocol.CMD_BATTERY_READ, [(1, b""), (2, b""), (3, b"")])
+        frame = protocol.parse_frame(raw, validate_crc=True)
+        self.assertEqual(frame.command_id, protocol.CMD_BATTERY_READ)
+        self.assertEqual(set(frame.parameters.keys()), {1, 2, 3})
+
+        corrupted = bytearray(raw)
+        corrupted[-1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            protocol.parse_frame(bytes(corrupted), validate_crc=True)
+
+    def test_earbuds_status_disconnected_and_connected(self) -> None:
+        off = service.earbuds_status(
+            client_factory=_FakeEarbudsClient,
+            bt_info_fn=lambda _: {"name": "HUAWEI FreeBuds 6i", "paired": True, "trusted": True, "connected": False},
+        )
+        self.assertFalse(off["connected"])
+        self.assertFalse(off["spp_ok"])
+
+        on = service.earbuds_status(
+            client_factory=_FakeEarbudsClient,
+            bt_info_fn=lambda _: {"name": "HUAWEI FreeBuds 6i", "paired": True, "trusted": True, "connected": True},
+        )
+        self.assertTrue(on["spp_ok"])
+        self.assertEqual(on["battery"]["left"], 35)
+        self.assertEqual(on["anc"]["mode_label"], "降噪")
+        self.assertEqual(on["dual_connect"]["devices"][0]["name"], "dragon-linux")
+
+
+if QObject is not None:
+
+    class _StubEarbudsBridge(QObject):
+        dataChanged = pyqtSignal()
+        busyChanged = pyqtSignal()
+
+        def __init__(self, data: dict[str, Any]) -> None:
+            super().__init__()
+            self._data = data
+
+        @pyqtProperty("QVariantMap", notify=dataChanged)
+        def earbudsData(self) -> dict[str, Any]:
+            return self._data
+
+        @pyqtProperty(bool, notify=busyChanged)
+        def busy(self) -> bool:
+            return False
+
+        @pyqtSlot()
+        def refresh(self) -> None:
+            pass
+
+        @pyqtSlot(str)
+        def setAncMode(self, mode: str) -> None:
+            pass
+
+        @pyqtSlot(str)
+        def setAncLevel(self, level: str) -> None:
+            pass
+
+        @pyqtSlot(bool)
+        def setDualConnectEnabled(self, enabled: bool) -> None:
+            pass
+
+        @pyqtSlot(str, bool)
+        def setDualConnectDevice(self, mac_hex: str, connect: bool) -> None:
+            pass
+
+        @pyqtSlot()
+        def connectBt(self) -> None:
+            pass
+
+        @pyqtSlot()
+        def disconnectBt(self) -> None:
+            pass
+
+
+    class TestEarbudsGui(unittest.TestCase):
+        def test_earbuds_page_loads_desktop_and_narrow(self) -> None:
+            bridge = _StubEarbudsBridge(
+                {
+                    "mac": "30:96:10:17:41:45",
+                    "name": "HUAWEI FreeBuds 6i",
+                    "paired": True,
+                    "trusted": True,
+                    "connected": True,
+                    "spp_ok": True,
+                    "battery": {"left": 35, "right": 37, "case": 86},
+                    "anc": {"mode": "cancellation", "mode_label": "降噪", "level": "dynamic", "level_label": "动态"},
+                    "dual_connect": {
+                        "enabled": True,
+                        "devices": [{"mac": "1D42DDC63DF8", "name": "dragon-linux", "connected": True}],
+                    },
+                    "anc_modes": [{"id": "normal", "label": "关闭"}, {"id": "cancellation", "label": "降噪"}, {"id": "awareness", "label": "透传"}],
+                    "anc_levels": [{"id": "comfort", "label": "轻度"}, {"id": "normal", "label": "均衡"}, {"id": "ultra", "label": "深度"}, {"id": "dynamic", "label": "动态"}],
+                }
+            )
+            qml = Path(__file__).resolve().parents[1] / "src/linux_mgr/ui/qml/EarbudsPage.qml"
+            with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software"):
+                app = QGuiApplication.instance() or QGuiApplication([])
+                for width, height in ((1080, 700), (420, 380)):
+                    view = QQuickView()
+                    view.rootContext().setContextProperty("earbudsBridge", bridge)
+                    view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+                    view.resize(width, height)
+                    view.setSource(QUrl.fromLocalFile(str(qml)))
+                    self.assertEqual(view.status(), QQuickView.Status.Ready, [e.toString() for e in view.errors()])
+                    view.show()
+                    app.processEvents()
+                    self.assertEqual(len(view.errors()), 0, [e.toString() for e in view.errors()])
+                    view.close()
+                    view.setSource(QUrl())
+
+
+if __name__ == "__main__":
+    unittest.main()

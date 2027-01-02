@@ -16,8 +16,10 @@ from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 from linux_mgr.core.config import ensure_initialized
 from linux_mgr.modules.power.global_gpu import VARS
 from linux_mgr.ui.bridge import ManagerBridge
+from linux_mgr.ui.earbuds_bridge import EarbudsBridge
 from linux_mgr.ui.network_bridge import NetworkBridge
 from linux_mgr.ui.peripherals_bridge import PeripheralsBridge
+from linux_mgr.ui.proxy_bridge import ProxyBridge
 from linux_mgr.ui.registry_bridge import RegistryBridge
 from linux_mgr.ui.resident import Resident
 from linux_mgr.ui.resident_client import ResidentClient
@@ -165,9 +167,15 @@ def launch_window(initial_tab: str | None = None) -> int:
     registry.changed.connect(bridge.registryChanged)
     peripherals = PeripheralsBridge(engine)
     peripherals.toastMessage.connect(bridge.toastMessage)
+    earbuds = EarbudsBridge(engine)
+    earbuds.toastMessage.connect(bridge.toastMessage)
+    proxy = ProxyBridge(engine)
+    proxy.toastMessage.connect(bridge.toastMessage)
     context = engine.rootContext()
     context.setContextProperty("networkBridge", NetworkBridge(engine))
     context.setContextProperty("peripheralsBridge", peripherals)
+    context.setContextProperty("earbudsBridge", earbuds)
+    context.setContextProperty("proxyBridge", proxy)
     context.setContextProperty("registryBridge", registry)
     context.setContextProperty("managerBridge", bridge)
     context.setContextProperty("resident", resident_client)

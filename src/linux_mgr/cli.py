@@ -533,6 +533,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_ms_link.add_argument("--apply", action="store_true", help="按当前供电状态立即执行一次联动")
     p_ms_link.add_argument("--json", action="store_true", dest="json_flag")
 
+    # proxy (mihomo)
+    p_proxy = sub.add_parser("proxy", help="本机 mihomo 代理服务与节点管理")
+    proxy_sub = p_proxy.add_subparsers(dest="proxy_cmd", required=True)
+
+    p_px_status = proxy_sub.add_parser("status", help="查看代理状态、模式与策略组")
+    p_px_status.add_argument("--no-proxies", action="store_true")
+    p_px_status.add_argument("--json", action="store_true", dest="json_flag")
+
+    for act_name, act_help in [("start", "启动 mihomo 服务"), ("stop", "停止 mihomo 服务"), ("restart", "重启 mihomo 服务")]:
+        p_px_act = proxy_sub.add_parser(act_name, help=act_help)
+        p_px_act.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_px_mode = proxy_sub.add_parser("mode", help="切换代理模式 (rule / global / direct)")
+    p_px_mode.add_argument("value", choices=("rule", "global", "direct"))
+    p_px_mode.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_px_sel = proxy_sub.add_parser("select", help="为策略组选择节点")
+    p_px_sel.add_argument("group")
+    p_px_sel.add_argument("node")
+    p_px_sel.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_px_delay = proxy_sub.add_parser("delay", help="测试指定节点延迟")
+    p_px_delay.add_argument("node")
+    p_px_delay.add_argument("--timeout", type=int, default=4000)
+    p_px_delay.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_px_upd = proxy_sub.add_parser("update", help="刷新代理订阅或 HTTP Provider")
+    p_px_upd.add_argument("--json", action="store_true", dest="json_flag")
+
+    # earbuds (HUAWEI FreeBuds 6i)
+    p_eb = sub.add_parser("earbuds", help="华为 FreeBuds 6i 耳机电量、降噪与双设备连接")
+    eb_sub = p_eb.add_subparsers(dest="earbuds_cmd", required=True)
+
+    p_eb_status = eb_sub.add_parser("status", help="查看耳机电量、降噪与双设备状态")
+    p_eb_status.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_eb_anc = eb_sub.add_parser("anc", help="切换降噪模式或强度")
+    p_eb_anc.add_argument("mode", choices=("normal", "cancellation", "awareness"))
+    p_eb_anc.add_argument("--level", choices=("comfort", "normal", "ultra", "dynamic"))
+    p_eb_anc.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_eb_dc = eb_sub.add_parser("dual-connect", help="开关双设备连接")
+    p_eb_dc.add_argument("state", choices=("on", "off"))
+    p_eb_dc.add_argument("--json", action="store_true", dest="json_flag")
+
+    for act_name, act_help in [("connect", "通过蓝牙连接耳机"), ("disconnect", "断开蓝牙耳机")]:
+        p_eb_act = eb_sub.add_parser(act_name, help=act_help)
+        p_eb_act.add_argument("--json", action="store_true", dest="json_flag")
+
     return parser
 
 
@@ -591,6 +640,78 @@ def main(argv: list[str] | None = None) -> int:
 
             _emit(network_status(), as_json)
             return 0
+
+        if args.command == "proxy":
+            from linux_mgr.modules.proxy.service import (
+                get_proxy_delay,
+                proxy_service_action,
+                proxy_status,
+                select_proxy,
+                set_proxy_mode,
+                update_subscription,
+            )
+
+            if args.proxy_cmd == "status":
+                data = proxy_status(include_proxies=not args.no_proxies)
+                if as_json:
+                    _emit(data, True)
+                else:
+                    tun = "TUN 已开" if data["tun_enabled"] else "TUN 未开"
+                    print(f"mihomo: {data['service_state']} · 模式 {data['mode_label']} · {tun} · 端口 {data['mixed_port']}")
+                    if data["error"]:
+                        print(f"提示: {data['error']}")
+                return 0
+            if args.proxy_cmd in ("start", "stop", "restart"):
+                _emit(proxy_service_action(args.proxy_cmd), as_json)
+                return 0
+            if args.proxy_cmd == "mode":
+                _emit(set_proxy_mode(args.value), as_json)
+                return 0
+            if args.proxy_cmd == "select":
+                _emit(select_proxy(args.group, args.node), as_json)
+                return 0
+            if args.proxy_cmd == "delay":
+                _emit(get_proxy_delay(args.node, timeout_ms=args.timeout), as_json)
+                return 0
+            if args.proxy_cmd == "update":
+                _emit(update_subscription(), as_json)
+                return 0
+
+        if args.command == "earbuds":
+            from linux_mgr.modules.earbuds.service import (
+                bt_connect,
+                bt_disconnect,
+                earbuds_status,
+                set_anc_mode,
+                set_dual_connect_enabled,
+            )
+
+            if args.earbuds_cmd == "status":
+                data = earbuds_status()
+                if as_json:
+                    _emit(data, True)
+                elif not data["connected"]:
+                    print(f"{data['name']} ({data['mac']}): 未连接")
+                else:
+                    bat = data.get("battery") or {}
+                    anc = data.get("anc") or {}
+                    print(f"{data['name']} ({data['mac']}) · 已连接")
+                    print(f"电量: 左 {bat.get('left')}% / 右 {bat.get('right')}% / 盒 {bat.get('case')}% · 降噪: {anc.get('mode_label', '?')} {anc.get('level_label', '')}")
+                    if data["error"]:
+                        print(f"提示: {data['error']}")
+                return 0
+            if args.earbuds_cmd == "anc":
+                _emit(set_anc_mode(args.mode, level=args.level), as_json)
+                return 0
+            if args.earbuds_cmd == "dual-connect":
+                _emit(set_dual_connect_enabled(args.state == "on"), as_json)
+                return 0
+            if args.earbuds_cmd == "connect":
+                _emit(bt_connect(), as_json)
+                return 0
+            if args.earbuds_cmd == "disconnect":
+                _emit(bt_disconnect(), as_json)
+                return 0
 
         if args.command == "mouse":
             from pathlib import Path as _Path

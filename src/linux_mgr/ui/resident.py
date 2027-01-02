@@ -12,8 +12,10 @@ from PyQt6.QtWidgets import QMenu, QMessageBox, QSystemTrayIcon
 
 from linux_mgr.core.config import load_config
 from linux_mgr.core.paths import config_root
+from linux_mgr.modules.earbuds.service import earbuds_status, load_earbuds_config
 from linux_mgr.modules.peripherals.service import apply_power_link
 from linux_mgr.modules.power.display_sync import read_mains_online
+from linux_mgr.modules.proxy.service import proxy_service_action, proxy_status, set_proxy_mode
 from linux_mgr.modules.power.global_gpu import write
 from linux_mgr.modules.power.rmechrevo import MODE_ID_TO_NAME
 
@@ -87,6 +89,7 @@ class Resident(QObject):
     changed = pyqtSignal()
     historyChanged = pyqtSignal()
     _peripheralEvent = pyqtSignal(str, str)
+    _earbudsNotify = pyqtSignal(str, str)
     MUX_DELAY_MS = 8000
     MUX_RETRY_MS = 4000
 
@@ -94,6 +97,7 @@ class Resident(QObject):
         super().__init__(app)
         self.bridge, self.show = bridge, show
         self._peripheralEvent.connect(self.log)
+        self._earbudsNotify.connect(self._notify_earbuds)
         self.options = rules()
         self.records = []
         self.state = {}
@@ -113,6 +117,18 @@ class Resident(QObject):
         if self.bus.isConnected():
             self.bus.connect(NOTIFY_SVC, NOTIFY_PATH, NOTIFY_SVC, 'ActionInvoked', self.on_notice_action)
             self.bus.connect(NOTIFY_SVC, NOTIFY_PATH, NOTIFY_SVC, 'NotificationClosed', self.on_notice_closed)
+        self._bt_cfg = load_earbuds_config()
+        self._bt_path = '/org/bluez/hci0/dev_' + self._bt_cfg['mac'].replace(':', '_')
+        self._sysbus = QDBusConnection.systemBus()
+        if self._sysbus.isConnected() and self._bt_cfg.get('notify_on_connect', True):
+            self._sysbus.connect(
+                'org.bluez',
+                self._bt_path,
+                'org.freedesktop.DBus.Properties',
+                'PropertiesChanged',
+                self.on_bt_properties_changed,
+            )
+        self._proxy_running = False
         self.menu = QMenu()
         self.menu.addAction('打开 Linux管理', lambda: show())
         self.label = self.menu.addAction('连接硬件服务中…')
@@ -125,8 +141,18 @@ class Resident(QObject):
             item.triggered.connect(lambda checked, i=idx: self.select(i))
             self.items.append(item)
         self.fan = self.menu.addAction('暴风强冷', self.toggle_fan)
+        self.proxy_menu = self.menu.addMenu('代理（mihomo）')
+        self.proxy_toggle = self.proxy_menu.addAction('启动代理', self._toggle_proxy)
+        self.proxy_mode_actions = {}
+        for code, lbl in (('rule', '规则模式'), ('global', '全局模式'), ('direct', '直连模式')):
+            act = self.proxy_menu.addAction(lbl, lambda checked=False, m=code: self._set_proxy_mode(m))
+            act.setCheckable(True)
+            self.proxy_mode_actions[code] = act
+        self.proxy_menu.addSeparator()
+        self.proxy_menu.addAction('打开代理控制', lambda: show('Proxy'))
+        self.menu.aboutToShow.connect(self._refresh_proxy_menu)
         self.menu.addSeparator()
-        for label, tab in [('显卡模式', 'Gpu'), ('硬件开关', 'Hardware'), ('性能调优', 'Tuning'), ('托盘与自动化', 'Resident')]:
+        for label, tab in [('显卡模式', 'Gpu'), ('硬件开关', 'Hardware'), ('性能调优', 'Tuning'), ('外设', 'Peripherals'), ('托盘与自动化', 'Resident')]:
             self.menu.addAction(label, lambda checked=False, t=tab: show(t))
         self.menu.addSeparator()
         self.restore = self.menu.addAction('还原硬件并停止服务…', self.restore_hardware)
@@ -330,6 +356,79 @@ class Resident(QObject):
             self.notice_want = want
         elif retries > 0 and want == self.suggested:
             self.schedule_mux(want, self.MUX_RETRY_MS, retries=retries - 1)
+
+    def _refresh_proxy_menu(self):
+        try:
+            st = proxy_status(include_proxies=False)
+        except Exception:
+            st = {'running': False, 'mode': '', 'mode_label': '不可用'}
+        self._proxy_running = bool(st.get('running'))
+        if self._proxy_running:
+            self.proxy_menu.setTitle('代理 · ' + st.get('mode_label', '运行中'))
+            self.proxy_toggle.setText('停止代理')
+        else:
+            self.proxy_menu.setTitle('代理 · 已停止')
+            self.proxy_toggle.setText('启动代理')
+        for code, act in self.proxy_mode_actions.items():
+            act.setEnabled(self._proxy_running)
+            act.setChecked(self._proxy_running and st.get('mode') == code)
+
+    def _toggle_proxy(self):
+        action = 'stop' if self._proxy_running else 'start'
+        def worker():
+            try:
+                proxy_service_action(action)
+                self._peripheralEvent.emit('info', '代理已停止' if action == 'stop' else '代理已启动')
+            except Exception as exc:
+                self._peripheralEvent.emit('error', f'代理操作失败 · {exc}')
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_proxy_mode(self, mode):
+        labels = {'rule': '规则', 'global': '全局', 'direct': '直连'}
+        def worker():
+            try:
+                set_proxy_mode(mode)
+                self._peripheralEvent.emit('info', f'代理已切换为{labels.get(mode, mode)}模式')
+            except Exception as exc:
+                self._peripheralEvent.emit('error', f'代理切模式失败 · {exc}')
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(str, 'QVariantMap', 'QStringList')
+    def on_bt_properties_changed(self, interface, changed, _invalidated):
+        if interface != 'org.bluez.Device1' or changed.get('Connected') is not True:
+            return
+        def worker():
+            time.sleep(2.0)
+            st = earbuds_status()
+            if not st.get('spp_ok'):
+                return
+            bat = st.get('battery') or {}
+            anc = st.get('anc') or {}
+            body = f"左耳 {bat.get('left', '?')}% · 右耳 {bat.get('right', '?')}% · 充电盒 {bat.get('case', '?')}%"
+            if anc.get('mode_label'):
+                body += f" · {anc['mode_label']}"
+            try:
+                self._earbudsNotify.emit(st.get('name', 'HUAWEI FreeBuds 6i'), body)
+            except RuntimeError:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    @pyqtSlot(str, str)
+    def _notify_earbuds(self, title, body):
+        if not self.bus.isConnected():
+            return
+        msg = QDBusMessage.createMethodCall(NOTIFY_SVC, NOTIFY_PATH, NOTIFY_SVC, 'Notify')
+        msg.setArguments([
+            'Linux管理',
+            _dbus_arg(0, QMetaType.Type.UInt),
+            'audio-headphones',
+            title,
+            body,
+            _dbus_arg([], QMetaType.Type.QStringList),
+            {'desktop-entry': 'linux-manager'},
+            6000,
+        ])
+        self.bus.asyncCall(msg)
 
     def _sync_peripheral_power(self, ac_online):
         def worker():
