@@ -31,6 +31,10 @@ Kirigami.ApplicationWindow {
         Resident: "托盘与自动化", Appearance: "外观设置" })
     readonly property var section: groups.find(g => g.tabs.includes(root.currentTab)) || groups[0]
     onCurrentTabChanged: {
+        managerBridge.setPowerPolling(currentTab === "Power")
+        if (currentTab === "Power" || currentTab === "Gpu" || currentTab === "Hardware" || currentTab === "Tuning") {
+            managerBridge.refreshPower()
+        }
         if (currentTab === "Scripts") managerBridge.refreshScripts()
         if (currentTab === "Services") managerBridge.refreshServices("managed")
         if (currentTab === "Apps") managerBridge.refreshApps("managed")

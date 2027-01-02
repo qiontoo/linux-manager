@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 import sys
 from collections.abc import Callable
@@ -98,9 +99,30 @@ def launch_gui(hidden: bool = False) -> int:
     bridge = ManagerBridge()
     engine = None
     root = None
+    destroy_timer = QTimer(app)
+    destroy_timer.setSingleShot(True)
+    destroy_timer.setInterval(30000)
+
+    def release_window() -> None:
+        nonlocal engine, root
+        if root is None or root.visibility() != QWindow.Visibility.Hidden:
+            return
+        old_root, old_engine = root, engine
+        root = None
+        engine = None
+        bridge.set_foreground(False)
+        old_root.close()
+        old_root.deleteLater()
+        if old_engine is not None:
+            old_engine.clearComponentCache()
+            old_engine.deleteLater()
+        gc.collect()
+
+    destroy_timer.timeout.connect(release_window)
 
     def activate(tab=None):
         nonlocal engine, root
+        destroy_timer.stop()
         if root is None:
             engine = QQmlApplicationEngine(app)
             registry = RegistryBridge(engine)
@@ -117,10 +139,23 @@ def launch_gui(hidden: bool = False) -> int:
             if not engine.rootObjects():
                 resident.log("error", "窗口加载失败，请检查 Linux管理 日志")
                 engine.deleteLater()
+                engine = None
                 return
             root = engine.rootObjects()[0]
-            root.visibilityChanged.connect(lambda v: bridge.set_foreground(
-                v not in (QWindow.Visibility.Hidden, QWindow.Visibility.Minimized)))
+
+            def on_visibility(v):
+                if v == QWindow.Visibility.Hidden:
+                    bridge.set_foreground(False)
+                    destroy_timer.start()
+                elif v == QWindow.Visibility.Minimized:
+                    destroy_timer.stop()
+                    bridge.set_foreground(False)
+                else:
+                    destroy_timer.stop()
+                    bridge.set_foreground(True)
+
+            root.visibilityChanged.connect(on_visibility)
+            bridge.setPowerPolling(root.property("currentTab") == "Power")
             if root.isVisible():
                 bridge.set_foreground(True)
         if tab is not None:

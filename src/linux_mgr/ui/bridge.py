@@ -151,15 +151,29 @@ class ManagerBridge(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(max(1000, self._poll_ms))
         self._timer.timeout.connect(self.refreshPower)
+        self._foreground = False
+        self._power_polling_enabled = True
         self._started = False
+
+    def _sync_power_timer(self) -> None:
+        if self._closing or not self._foreground or not self._power_polling_enabled:
+            self._timer.stop()
+        else:
+            self._timer.start()
+
+    @pyqtSlot(bool)
+    def setPowerPolling(self, enabled: bool) -> None:
+        self._power_polling_enabled = bool(enabled)
+        self._sync_power_timer()
 
     def set_foreground(self, visible: bool) -> None:
         if self._closing:
             return
+        self._foreground = bool(visible)
         if not visible:
             self._timer.stop()
             return
-        self._timer.start()
+        self._sync_power_timer()
         self.refreshPower()
         if not self._started:
             self._started = True
@@ -182,10 +196,11 @@ class ManagerBridge(QObject):
 
     @property
     def is_foreground(self) -> bool:
-        return self._timer.isActive()
+        return self._foreground
 
     def shutdown(self) -> None:
         self._closing = True
+        self._foreground = False
         if self._timer.isActive():
             self._timer.stop()
 
