@@ -61,16 +61,9 @@ def bluetooth_info(mac: str) -> Dict[str, Any]:
     return info
 
 
-def earbuds_status(
-    *,
-    client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
-    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
-) -> Dict[str, Any]:
-    cfg = load_earbuds_config()
-    mac = cfg["mac"]
-    bt = bt_info_fn(mac)
-    out: Dict[str, Any] = {
-        "mac": mac,
+def _base_status(cfg: Dict[str, Any], bt: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "mac": cfg["mac"],
         "name": bt.get("name") or cfg["name"],
         "paired": bool(bt.get("paired")),
         "trusted": bool(bt.get("trusted")),
@@ -85,19 +78,52 @@ def earbuds_status(
         "anc_levels": [{"id": k, "label": v} for k, v in ANC_LEVEL_LABELS_ZH.items()],
         "updated_at": time.strftime("%H:%M:%S"),
     }
-    if not out["connected"]:
+
+
+def _populate_from_client(out: Dict[str, Any], client: FreeBudsClient) -> Dict[str, Any]:
+    out["battery"] = client.read_battery()
+    out["anc"] = client.read_anc()
+    out["dual_connect"] = client.read_dual_connect()
+    out["spp_ok"] = True
+    out["connected"] = True
+    out["updated_at"] = time.strftime("%H:%M:%S")
+    return out
+
+
+def _with_single_session(
+    action: Optional[Callable[[FreeBudsClient], None]] = None,
+    *,
+    post_delay_s: float = 0.0,
+    client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
+) -> Dict[str, Any]:
+    cfg = load_earbuds_config()
+    bt = bt_info_fn(cfg["mac"])
+    out = _base_status(cfg, bt)
+    if action is None and not out["connected"]:
         out["error"] = "耳机未通过蓝牙连接"
         return out
     with _BT_LOCK:
         try:
-            with client_factory(mac) as client:
-                out["battery"] = client.read_battery()
-                out["anc"] = client.read_anc()
-                out["dual_connect"] = client.read_dual_connect()
-                out["spp_ok"] = True
+            with client_factory(cfg["mac"]) as client:
+                if action is not None:
+                    action(client)
+                    if post_delay_s > 0:
+                        time.sleep(post_delay_s)
+                _populate_from_client(out, client)
         except Exception as exc:
+            if action is not None:
+                raise
             out["error"] = str(exc)
     return out
+
+
+def earbuds_status(
+    *,
+    client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
+) -> Dict[str, Any]:
+    return _with_single_session(client_factory=client_factory, bt_info_fn=bt_info_fn)
 
 
 def set_anc_mode(
@@ -105,32 +131,36 @@ def set_anc_mode(
     level: Optional[str] = None,
     *,
     client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
 ) -> Dict[str, Any]:
-    cfg = load_earbuds_config()
-    with _BT_LOCK:
-        with client_factory(cfg["mac"]) as client:
-            client.set_anc(mode, level=level)
-    return earbuds_status(client_factory=client_factory)
+    return _with_single_session(
+        lambda client: client.set_anc(mode, level=level),
+        client_factory=client_factory,
+        bt_info_fn=bt_info_fn,
+    )
 
 
 def set_anc_level(
     level: str,
     *,
     client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
 ) -> Dict[str, Any]:
-    return set_anc_mode("cancellation", level=level, client_factory=client_factory)
+    return set_anc_mode("cancellation", level=level, client_factory=client_factory, bt_info_fn=bt_info_fn)
 
 
 def set_dual_connect_enabled(
     enabled: bool,
     *,
     client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
 ) -> Dict[str, Any]:
-    cfg = load_earbuds_config()
-    with _BT_LOCK:
-        with client_factory(cfg["mac"]) as client:
-            client.set_dual_connect_enabled(enabled)
-    return earbuds_status(client_factory=client_factory)
+    return _with_single_session(
+        lambda client: client.set_dual_connect_enabled(enabled),
+        post_delay_s=0.15,
+        client_factory=client_factory,
+        bt_info_fn=bt_info_fn,
+    )
 
 
 def set_dual_connect_device(
@@ -138,13 +168,14 @@ def set_dual_connect_device(
     connect: bool,
     *,
     client_factory: Callable[[str], FreeBudsClient] = FreeBudsClient,
+    bt_info_fn: Callable[[str], Dict[str, Any]] = bluetooth_info,
 ) -> Dict[str, Any]:
-    cfg = load_earbuds_config()
-    with _BT_LOCK:
-        with client_factory(cfg["mac"]) as client:
-            client.dual_connect_action(mac_hex, connect)
-    time.sleep(0.4)
-    return earbuds_status(client_factory=client_factory)
+    return _with_single_session(
+        lambda client: client.dual_connect_action(mac_hex, connect),
+        post_delay_s=0.5,
+        client_factory=client_factory,
+        bt_info_fn=bt_info_fn,
+    )
 
 
 def bt_connect() -> Dict[str, Any]:
