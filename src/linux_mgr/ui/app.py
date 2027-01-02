@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -215,7 +216,14 @@ def launch_window(initial_tab: str | None = None) -> int:
     bridge.setPowerPolling(root.property("currentTab") == "Power")
     show_window(initial_tab)
     bridge.set_foreground(True)
-    return app.exec()
+    rc = app.exec()
+    ui_guard.close()
+    lock.unlock()
+    bridge.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Prevent lingering CUDA/Wayland teardown threads from trapping the closed UI process.
+    os._exit(rc)
 
 
 def launch_gui(hidden: bool = False, initial_tab: str | None = None, window_only: bool = False) -> int:
@@ -244,14 +252,24 @@ def launch_gui(hidden: bool = False, initial_tab: str | None = None, window_only
     app.setQuitOnLastWindowClosed(False)
     bridge = ManagerBridge()
     ui_proc: QProcess | None = None
+    ui_started_at = 0.0
 
     def open_ui(tab: str | None = None) -> None:
-        nonlocal ui_proc
+        nonlocal ui_proc, ui_started_at
         if ui_guard.try_activate_existing(timeout_ms=400, tab=tab):
             return
         if ui_proc is not None and ui_proc.state() != QProcess.ProcessState.NotRunning:
-            QTimer.singleShot(250, lambda: ui_guard.try_activate_existing(timeout_ms=400, tab=tab))
-            return
+            if time.monotonic() - ui_started_at < 3.0:
+                QTimer.singleShot(300, lambda: ui_guard.try_activate_existing(timeout_ms=400, tab=tab))
+                return
+            # Dead socket on a lingering window process: reclaim it and relaunch cleanly.
+            stale = ui_proc
+            ui_proc = None
+            stale.terminate()
+            if not stale.waitForFinished(800):
+                stale.kill()
+                stale.waitForFinished(400)
+            stale.deleteLater()
         proc = QProcess(app)
         args = ["-m", "linux_mgr", "gui", "--window"]
         if tab:
@@ -259,6 +277,7 @@ def launch_gui(hidden: bool = False, initial_tab: str | None = None, window_only
         proc.finished.connect(lambda *_: _clear_ui_proc(proc))
         proc.start(sys.executable, args)
         ui_proc = proc
+        ui_started_at = time.monotonic()
 
     def _clear_ui_proc(proc: QProcess) -> None:
         nonlocal ui_proc
