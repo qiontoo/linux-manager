@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import threading
 import time
 
 from PyQt6.QtCore import QMetaType, QObject, QTimer, QProcess, pyqtProperty, pyqtSignal, pyqtSlot
@@ -11,6 +12,7 @@ from PyQt6.QtWidgets import QMenu, QMessageBox, QSystemTrayIcon
 
 from linux_mgr.core.config import load_config
 from linux_mgr.core.paths import config_root
+from linux_mgr.modules.peripherals.service import apply_power_link
 from linux_mgr.modules.power.display_sync import read_mains_online
 from linux_mgr.modules.power.global_gpu import write
 from linux_mgr.modules.power.rmechrevo import MODE_ID_TO_NAME
@@ -84,12 +86,14 @@ def rules():
 class Resident(QObject):
     changed = pyqtSignal()
     historyChanged = pyqtSignal()
+    _peripheralEvent = pyqtSignal(str, str)
     MUX_DELAY_MS = 8000
     MUX_RETRY_MS = 4000
 
     def __init__(self, app, icon, bridge, show):
         super().__init__(app)
         self.bridge, self.show = bridge, show
+        self._peripheralEvent.connect(self.log)
         self.options = rules()
         self.records = []
         self.state = {}
@@ -232,7 +236,10 @@ class Resident(QObject):
             self.pending = None
             self.log('error', '自动模式回执超时，请核对当前模式')
         if raw is None or raw != self.last_ac:
+            prev_ac = self.last_ac
             self.last_ac = raw
+            if raw is not None and prev_ac is not None and raw != prev_ac:
+                self._sync_peripheral_power(raw)
             return
         if not self.state or self.pending:
             return
@@ -323,6 +330,25 @@ class Resident(QObject):
             self.notice_want = want
         elif retries > 0 and want == self.suggested:
             self.schedule_mux(want, self.MUX_RETRY_MS, retries=retries - 1)
+
+    def _sync_peripheral_power(self, ac_online):
+        def worker():
+            res = apply_power_link(ac_online)
+            action = res.get('action')
+            if action == 'applied':
+                label = '插电' if ac_online else '拔电'
+                msg = f"外设联动 · {label}切至 {res['target']}"
+                try:
+                    self._peripheralEvent.emit('info', msg)
+                except RuntimeError:
+                    pass
+            elif action == 'error':
+                try:
+                    self._peripheralEvent.emit('error', f"外设联动失败 · {res.get('error', '')}")
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def remind(self, want):
         if want == self.suggested:

@@ -482,6 +482,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_bak_rb.add_argument("--dry-run", action="store_true")
     p_bak_rb.add_argument("--json", action="store_true", dest="json_flag")
 
+    # mouse (peripherals)
+    p_mouse = sub.add_parser("mouse", help="雷柏 VT 系列鼠标配置与电量读取")
+    mouse_sub = p_mouse.add_subparsers(dest="mouse_cmd", required=True)
+
+    p_ms_list = mouse_sub.add_parser("list", help="列出已连接的雷柏 HID 接口")
+    p_ms_list.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_ms_status = mouse_sub.add_parser("status", help="查看实时电量、连接与当前参数")
+    p_ms_status.add_argument("--no-live", action="store_true", help="仅读取 EEPROM 设置，不等待心跳报告")
+    p_ms_status.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_ms_set = mouse_sub.add_parser("set", help="修改鼠标参数（首次写入前自动备份）")
+    p_ms_set.add_argument("--stage", type=int, help="当前 DPI 档位（0-6）")
+    p_ms_set.add_argument("--dpi", type=int, help="设置指定档位的 DPI（50-30000，配合 --stage 或默认第 0 档）")
+    p_ms_set.add_argument("--polling", help="回报率（125Hz..8000Hz）")
+    p_ms_set.add_argument("--sensor-mode", help="传感器模式（office/balanced/firepower/hyperCore/competitive/frenzy）")
+    p_ms_set.add_argument("--key-scan", help="按键扫描率（1000Hz/2000Hz/4000Hz/8000Hz）")
+    p_ms_set.add_argument("--lod", type=float, help="静默高度 mm（如 1.1）")
+    p_ms_set.add_argument("--angle", type=int, help="传感器角度（-30..30）")
+    p_ms_set.add_argument("--motion-sync", choices=("on", "off"))
+    p_ms_set.add_argument("--glass", choices=("on", "off"))
+    p_ms_set.add_argument("--linear", choices=("on", "off"))
+    p_ms_set.add_argument("--ripple", choices=("on", "off"))
+    p_ms_set.add_argument("--debounce-press", type=int)
+    p_ms_set.add_argument("--debounce-release", type=int)
+    p_ms_set.add_argument("--rf-protocol", choices=("turbo", "initial"))
+    p_ms_set.add_argument("--rf-boost", choices=("adaptive", "maximum"))
+    p_ms_set.add_argument("--sleep", type=int, help="无线休眠时间（1-60 分钟）")
+    p_ms_set.add_argument("--low-bat-light", choices=("on", "off"))
+    p_ms_set.add_argument("--dry-run", action="store_true")
+    p_ms_set.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_ms_bak = mouse_sub.add_parser("backup", help="备份鼠标当前设置")
+    p_ms_bak.add_argument("--path", help="自定义备份路径")
+    p_ms_bak.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_ms_res = mouse_sub.add_parser("restore", help="从备份恢复鼠标设置")
+    p_ms_res.add_argument("--path", help="自定义备份路径")
+    p_ms_res.add_argument("--dry-run", action="store_true")
+    p_ms_res.add_argument("--json", action="store_true", dest="json_flag")
+
+    p_ms_link = mouse_sub.add_parser("power-link", help="查看或配置电脑插拔电回报率联动")
+    p_ms_link.add_argument("--enable", action="store_true")
+    p_ms_link.add_argument("--disable", action="store_true")
+    p_ms_link.add_argument("--ac", help="插电回报率（如 2000Hz）")
+    p_ms_link.add_argument("--battery", help="拔电回报率（如 500Hz）")
+    p_ms_link.add_argument("--apply", action="store_true", help="按当前供电状态立即执行一次联动")
+    p_ms_link.add_argument("--json", action="store_true", dest="json_flag")
+
     return parser
 
 
@@ -540,6 +589,107 @@ def main(argv: list[str] | None = None) -> int:
 
             _emit(network_status(), as_json)
             return 0
+
+        if args.command == "mouse":
+            from pathlib import Path as _Path
+            from linux_mgr.modules.peripherals.service import (
+                apply_power_link,
+                list_mice,
+                load_power_link,
+                mouse_apply_settings,
+                mouse_backup,
+                mouse_restore,
+                mouse_status,
+                save_power_link,
+            )
+            from linux_mgr.modules.power.display_sync import read_mains_online
+
+            if args.mouse_cmd == "list":
+                _emit(list_mice(), as_json)
+                return 0
+            if args.mouse_cmd == "status":
+                data = mouse_status(include_live=not args.no_live)
+                if as_json:
+                    _emit(data, True)
+                elif not data["connected"]:
+                    print(data["error"])
+                else:
+                    dev = data["device"]
+                    s = data["settings"]
+                    live = data["live"]
+                    bat = f"{live['battery_percent']}%" if "battery_percent" in live else "未读取"
+                    print(f"{dev['model']} ({dev['vendor_id']}:{dev['product_id']} · {dev['link_mode']})")
+                    print(f"电量: {bat} · 当前 DPI: 档位 {s['current_dpi_stage'] + 1} ({s['dpi_stages_x'][s['current_dpi_stage']]}) · 回报率: {s['polling_rate_label']}")
+                    print(f"模式: {s['sensor_mode_preset']} · 按键扫描: {s['key_scan_rate_label']} · 静默高度: {s['liftoff_label']} · 休眠: {s['sleep_time_minutes']} 分钟")
+                    pl = data["power_link"]
+                    print(f"插拔电联动: {'已开启' if pl['power_link_enabled'] else '已关闭'}（插电 {pl['ac_polling_rate']} / 拔电 {pl['battery_polling_rate']}）")
+                return 0
+            if args.mouse_cmd == "set":
+                changes: dict[str, Any] = {}
+                if args.dpi is not None:
+                    changes["stage_dpi"] = {"stage": args.stage if args.stage is not None else 0, "dpi": args.dpi}
+                elif args.stage is not None:
+                    changes["dpi_stage"] = args.stage
+                if args.polling:
+                    changes["polling_rate"] = args.polling
+                if args.sensor_mode:
+                    changes["sensor_mode"] = args.sensor_mode
+                if args.key_scan:
+                    changes["key_scan_rate"] = args.key_scan
+                if args.lod is not None:
+                    changes["liftoff_mm"] = args.lod
+                if args.angle is not None:
+                    changes["angle"] = args.angle
+                if args.motion_sync:
+                    changes["motion_sync"] = args.motion_sync == "on"
+                if args.glass:
+                    changes["glass_tracking"] = args.glass == "on"
+                if args.linear:
+                    changes["linear_correction"] = args.linear == "on"
+                if args.ripple:
+                    changes["ripple_correction"] = args.ripple == "on"
+                if args.debounce_press is not None:
+                    changes["debounce_press_ms"] = args.debounce_press
+                if args.debounce_release is not None:
+                    changes["debounce_release_ms"] = args.debounce_release
+                if args.rf_protocol:
+                    changes["rf_protocol"] = args.rf_protocol
+                if args.rf_boost:
+                    changes["rf_boost"] = args.rf_boost
+                if args.sleep is not None:
+                    changes["sleep_time_minutes"] = args.sleep
+                if args.low_bat_light:
+                    changes["low_battery_light"] = args.low_bat_light == "on"
+                _emit(mouse_apply_settings(changes, dry_run=args.dry_run), as_json)
+                return 0
+            if args.mouse_cmd == "backup":
+                _emit(mouse_backup(_Path(args.path) if args.path else None), as_json)
+                return 0
+            if args.mouse_cmd == "restore":
+                _emit(mouse_restore(_Path(args.path) if args.path else None, dry_run=args.dry_run), as_json)
+                return 0
+            if args.mouse_cmd == "power-link":
+                if args.enable and args.disable:
+                    raise ValueError("--enable 与 --disable 不能同时指定")
+                updates: dict[str, Any] = {}
+                if args.enable:
+                    updates["power_link_enabled"] = True
+                elif args.disable:
+                    updates["power_link_enabled"] = False
+                if args.ac:
+                    updates["ac_polling_rate"] = args.ac
+                if args.battery:
+                    updates["battery_polling_rate"] = args.battery
+                cfg = save_power_link(updates) if updates else load_power_link()
+                result: dict[str, Any] = {"config": cfg}
+                if args.apply:
+                    ac = read_mains_online()
+                    if ac is None:
+                        result["applied"] = {"action": "unknown_ac"}
+                    else:
+                        result["applied"] = apply_power_link(ac, force=True)
+                _emit(result, as_json)
+                return 0
 
         if args.command == "gui":
             from linux_mgr.ui.app import launch_gui

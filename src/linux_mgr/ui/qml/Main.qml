@@ -20,13 +20,14 @@ Kirigami.ApplicationWindow {
     readonly property var groups: [
         { label: "电源与监控", shortName: "电源", icon: "battery-good", tabs: ["Power"] },
         { label: "硬件与性能", shortName: "硬件", icon: "computer-laptop", tabs: ["Gpu", "Hardware", "Tuning"] },
+        { label: "外设", shortName: "外设", icon: "input-mouse", tabs: ["Peripherals"] },
         { label: "脚本与服务", shortName: "服务", icon: "utilities-terminal", tabs: ["Scripts", "Services", "Registry"] },
         { label: "软件管理", shortName: "软件", icon: "applications-all", tabs: ["Apps"] },
         { label: "网络状态", shortName: "网络", icon: "network-wired", tabs: ["Network"] },
         { label: "设置", shortName: "设置", icon: "configure", tabs: ["Resident", "Appearance"] }
     ]
     readonly property var labels: ({ Gpu: "显卡模式", Hardware: "硬件开关", Tuning: "性能调优",
-        Scripts: "脚本与规则", Services: "系统服务", Registry: "配置与恢复",
+        Peripherals: "雷柏鼠标", Scripts: "脚本与规则", Services: "系统服务", Registry: "配置与恢复",
         Resident: "托盘与自动化", Appearance: "外观设置" })
     readonly property var section: groups.find(g => g.tabs.includes(root.currentTab)) || groups[0]
     onCurrentTabChanged: {
@@ -71,7 +72,7 @@ Kirigami.ApplicationWindow {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.margins: 6
-                    columns: root.compactWindow ? 6 : 1
+                    columns: root.compactWindow ? 7 : 1
                     columnSpacing: 2
                     rowSpacing: decor.compactDensity ? 2 : 5
                     uniformCellWidths: true

@@ -17,6 +17,7 @@ from PyQt6.QtQml import QQmlApplicationEngine
 from linux_mgr.core.config import ensure_initialized
 from linux_mgr.ui.bridge import ManagerBridge
 from linux_mgr.ui.network_bridge import NetworkBridge
+from linux_mgr.ui.peripherals_bridge import PeripheralsBridge
 from linux_mgr.ui.registry_bridge import RegistryBridge
 
 
@@ -101,8 +102,11 @@ def launch_gui(hidden: bool = False) -> int:
             engine = QQmlApplicationEngine(app)
             registry = RegistryBridge(engine)
             registry.changed.connect(bridge.registryChanged)
+            peripherals = PeripheralsBridge(engine)
+            peripherals.toastMessage.connect(bridge.toastMessage)
             context = engine.rootContext()
             context.setContextProperty("networkBridge", NetworkBridge(engine))
+            context.setContextProperty("peripheralsBridge", peripherals)
             context.setContextProperty("registryBridge", registry)
             context.setContextProperty("managerBridge", bridge)
             context.setContextProperty("resident", resident)
