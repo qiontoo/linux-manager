@@ -207,7 +207,8 @@ class FreeBudsClient:
             level_code = ANC_CANCEL_LEVEL_TO_CODE[level]
         else:
             level_code = 0 if mode_code == 0 else 0xFF
-        self.request(CMD_ANC_WRITE, [(1, bytes([level_code, mode_code]))])
+        # Note: READ (0x2B2A) returns [level, mode], while WRITE (0x2B04) expects [mode, level].
+        self.request(CMD_ANC_WRITE, [(1, bytes([mode_code, level_code]))])
         return self.read_anc()
 
     def read_dual_connect(self) -> Dict[str, object]:

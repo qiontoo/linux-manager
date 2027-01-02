@@ -59,6 +59,24 @@ class TestEarbudsProtocolAndService(unittest.TestCase):
         with self.assertRaises(ValueError):
             protocol.parse_frame(bytes(corrupted), validate_crc=True)
 
+    def test_set_anc_writes_mode_before_level(self) -> None:
+        client = protocol.FreeBudsClient("00:00:00:00:00:00")
+        sent: list[tuple[bytes, list[tuple[int, bytes | int]]]] = []
+
+        def fake_request(cmd: bytes, params: list[tuple[int, bytes | int]], *, expect_cmd: bytes | None = None):
+            sent.append((cmd, params))
+            return protocol.SppFrame(command_id=cmd, parameters={1: b"\x03\x01"})
+
+        client.request = fake_request  # type: ignore[method-assign]
+        client.set_anc("awareness")
+        self.assertEqual(sent[0], (protocol.CMD_ANC_WRITE, [(1, b"\x02\xff")]))
+        sent.clear()
+        client.set_anc("normal")
+        self.assertEqual(sent[0], (protocol.CMD_ANC_WRITE, [(1, b"\x00\x00")]))
+        sent.clear()
+        client.set_anc("cancellation", "ultra")
+        self.assertEqual(sent[0], (protocol.CMD_ANC_WRITE, [(1, b"\x01\x02")]))
+
     def test_earbuds_status_disconnected_and_connected(self) -> None:
         off = service.earbuds_status(
             client_factory=_FakeEarbudsClient,
